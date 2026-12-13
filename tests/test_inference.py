@@ -1,0 +1,370 @@
+"""Provider inference, SQLite reuse, and the two-step classification API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from autopsy import mcp_server
+from autopsy.config import Settings
+from autopsy.demo_data import seed_demo_dataset
+from autopsy.inference import (
+    Classification,
+    Completion,
+    InferenceError,
+    ModelProvider,
+    ProviderExecutor,
+)
+from autopsy.loop import ErrorAnalysisLoop, EventBus
+from autopsy.server import create_app
+from autopsy.store import DatasetStore, StoreRegistry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "path", "data"),
+    [
+        (
+            "openai",
+            "/v1/chat/completions",
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
+        ),
+        (
+            "openai-compatible",
+            "/v1/chat/completions",
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
+        ),
+        (
+            "anthropic",
+            "/v1/messages",
+            {
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": '{"label":"neutral"}'}],
+            },
+        ),
+        (
+            "vertex",
+            "/v1/projects/test-project/locations/global/publishers/google/models/model:generateContent",
+            {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": '{"label":"neutral"}'}]},
+                    }
+                ]
+            },
+        ),
+    ],
+)
+async def test_provider_requests(provider, path, data) -> None:
+    cfg = Settings(
+        inference_provider=provider,
+        inference_model="model",
+        inference_api_key="secret",
+        inference_base_url="https://example.test" + ("/v1" if provider != "vertex" else ""),
+        inference_vertex_project="test-project",
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == path
+        import json
+
+        body = json.loads(request.content)
+        if provider == "anthropic":
+            assert request.headers["x-api-key"] == "secret"
+            assert body["output_config"]["format"]["schema"]["required"] == ["label"]
+        elif provider == "vertex":
+            assert request.headers["Authorization"] == "Bearer secret"
+            assert body["generationConfig"]["responseJsonSchema"]["required"] == ["label"]
+        else:
+            assert request.headers["Authorization"] == "Bearer secret"
+            assert body["response_format"]["json_schema"]["schema"]["required"] == ["label"]
+        return httpx.Response(200, json=data)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        result = await ModelProvider(cfg).generate(client, "Categorize the message", Classification)
+    assert result.label == "neutral"
+
+
+@pytest.mark.asyncio
+async def test_provider_loop_uses_cache_and_existing_result_tables(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = DatasetStore("demo", str(tmp_path / "demo"))
+    seed = await seed_demo_dataset(store)
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
+    client_calls = 0
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        nonlocal client_calls
+        client_calls += 1
+        if output.__name__ == "Decision":
+            return output(value='"test manipulation"' in prompt.lower())
+        if output.__name__ == "Classification":
+            return output(label="no_issue")
+        return output(text="Turn 5: The failed run skipped a covering test.")
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    first = await loop.start_open_coding_run(
+        store, mode="refresh_all", limit=1, await_completion=True
+    )
+    assert first["status"] == "succeeded"
+    assert first["model"] == "test"
+    assert "AI.IF" in first["sql_text"]
+    assert client_calls > 0
+
+    # The first run updates the active label set. Let that change settle before checking reuse.
+    second = await loop.start_open_coding_run(
+        store, mode="refresh_all", limit=1, await_completion=True
+    )
+    assert second["status"] == "succeeded"
+    cached = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    previous_calls = client_calls
+    third = await cached.start_open_coding_run(
+        store, mode="refresh_all", limit=1, await_completion=True
+    )
+    assert third["status"] == "succeeded"
+    assert client_calls == previous_calls
+
+    axial = await loop.apply_axial_codes_with_quail(store)
+    assert axial["links_written"] == 60
+    assert store.read_rows("trace_axial_codes")[0]["source"] == "model_inference"
+
+    compare = await loop.run_semantic_divergence(
+        store,
+        left_id=seed["trace_ids"]["django__14915_qwen"],
+        right_id=seed["trace_ids"]["django__14915_sonnet"],
+    )
+    assert compare["comparisons"][0]["semantic_div_turn"] == 5
+
+
+@pytest.mark.asyncio
+async def test_provider_cancel_does_not_turn_unfinished_windows_into_clean_traces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = DatasetStore("demo", str(tmp_path / "demo"))
+    await seed_demo_dataset(store)
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    run = await loop.start_open_coding_run(store, mode="refresh_all", limit=1)
+    await asyncio.wait_for(started.wait(), timeout=10)
+    assert await loop.cancel_active_run(store)
+    assert finished.is_set()
+    cancelled_run = store.get_run(run["run_id"])
+    assert cancelled_run is not None
+    assert cancelled_run["status"] == "cancelled"
+    assert not any(r["run_id"] == run["run_id"] for r in store.read_rows("codes"))
+
+
+def test_ad_hoc_classification_http_round_trip(tmp_path: Path, monkeypatch) -> None:
+    calls = 0
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        nonlocal calls
+        calls += 1
+        if "provider-error" in prompt:
+            raise InferenceError("Model refused the request.")
+        return output(label="neutral")
+
+    def reject_datafusion(*args, **kwargs):
+        pytest.fail("Provider-mode SQL must run in SQLite")
+
+    monkeypatch.setattr(DatasetStore, "execute_datafusion_sql", reject_datafusion)
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    app = create_app(
+        Settings(
+            storage_uri=str(tmp_path),
+            inference_provider="openai-compatible",
+            inference_model="test",
+            inference_base_url="https://example.test/v1",
+        )
+    )
+    with TestClient(app) as client:
+        path = "/api/v1/datasets/demo/classify"
+        body = {
+            "sql": "SELECT 'row-1' AS row_id, 'hello' AS input_text",
+            "labels": {"negative": "An explicit complaint", "neutral": "No complaint"},
+        }
+        preview = client.post(path, json={**body, "dry_run": True})
+        assert preview.json() == {"run_id": None, "rows": 1, "dry_run": True}
+        assert calls == 0
+        bad_sql = client.post(path, json={**body, "sql": "SELECT 1 WHERE FALSE"})
+        assert bad_sql.status_code == 400
+
+        run = client.post(path, json=body)
+        assert run.status_code == 200, run.text
+        run_id = run.json()["run_id"]
+        sql = f"SELECT row_id, label FROM inference_labels WHERE run_id = '{run_id}'"
+        rows = client.get("/d/demo/sql.json", params={"sql": sql})
+        assert rows.json()["rows"] == [{"row_id": "row-1", "label": "neutral"}]
+        failure = client.post(
+            path, json={**body, "sql": body["sql"].replace("hello", "provider-error")}
+        )
+        assert failure.status_code == 502
+        all_labels = client.get(
+            "/d/demo/sql.json", params={"sql": "SELECT * FROM inference_labels"}
+        )
+        assert len(all_labels.json()["rows"]) == 1
+        other_dataset = client.get("/d/other/sql.json", params={"sql": sql})
+        assert other_dataset.json()["rows"] == []
+        query = "SELECT AI.CLASSIFY('hello', ['negative', 'neutral']) AS label"
+        result = client.get("/d/demo/sql.json", params={"sql": query})
+        assert result.status_code == 200, result.text
+        assert result.json()["engine"] == "sqlite"
+        assert result.json()["rows"] == [{"label": "neutral"}]
+        before = calls
+        explained = client.get("/d/demo/sql.json", params={"sql": query, "dry_run": True})
+        assert explained.status_code == 200, explained.text
+        assert explained.json()["explain"]["plan_text"]
+        assert calls == before
+        forbidden = client.get(
+            "/d/demo/sql.json", params={"sql": "ATTACH DATABASE ':memory:' AS other"}
+        )
+        assert forbidden.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_mcp_ai_sql_reuses_repeated_model_calls(tmp_path: Path, monkeypatch) -> None:
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
+    executor = ProviderExecutor(cfg)
+    monkeypatch.setattr(mcp_server, "_settings", cfg)
+    monkeypatch.setattr(mcp_server, "_inference", executor)
+    monkeypatch.setattr(mcp_server, "_registry", StoreRegistry(cfg.storage_uri))
+    calls = 0
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        nonlocal calls
+        calls += 1
+        return output(label="positive")
+
+    async def discard_progress(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    monkeypatch.setattr(mcp_server, "_emit_sql_progress", discard_progress)
+    query = """
+        SELECT AI.CLASSIFY('a review', ['positive', 'neutral']) AS label
+        WHERE AI.CLASSIFY('a review', ['positive', 'neutral']) = 'positive'
+    """
+    result = json.loads(await mcp_server.ea_run_sql("demo", query))
+    assert result["engine"] == "sqlite"
+    assert result["rows"] == [{"label": "positive"}]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_ai_map_accepts_text_truncated_at_token_limit() -> None:
+    settings = Settings(
+        inference_provider="openai", inference_model="test", inference_api_key="test"
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["max_completion_tokens"] == 5
+        assert "response_format" not in body
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "length", "message": {"content": "A short"}}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        result = await ModelProvider(settings).generate(client, "Explain", Completion, tokens=5)
+    assert result.text == "A short"
+
+
+def test_provider_api_rejects_cross_site_and_requires_remote_token(tmp_path: Path) -> None:
+    path = "/d/demo/sql.json"
+    params = {"sql": "SELECT 1 AS result"}
+    settings = Settings(
+        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+    )
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        for fetch_site in ("cross-site", "same-site"):
+            assert (
+                client.get(path, params=params, headers={"Sec-Fetch-Site": fetch_site}).status_code
+                == 403
+            )
+        assert (
+            client.get(path, params=params, headers={"Origin": "http://localhost"}).status_code
+            == 200
+        )
+
+    remote = settings.model_copy(update={"host": "0.0.0.0", "api_token": "test-token"})
+    with TestClient(create_app(remote), base_url="https://autopsy.example") as client:
+        assert client.get(path, params=params).status_code == 401
+        assert (
+            client.get(
+                path, params=params, headers={"Authorization": "Bearer test-token"}
+            ).status_code
+            == 200
+        )
+
+
+@pytest.mark.asyncio
+async def test_ad_hoc_evaluation_budget_and_chart_failure(tmp_path: Path, monkeypatch) -> None:
+    cfg = Settings(
+        storage_uri=str(tmp_path),
+        inference_provider="openai",
+        inference_model="test",
+        inference_sql_ai_limit=1,
+    )
+    registry = StoreRegistry(str(tmp_path))
+    executor = ProviderExecutor(cfg)
+    monkeypatch.setattr(mcp_server, "_settings", cfg)
+    monkeypatch.setattr(mcp_server, "_inference", executor)
+    monkeypatch.setattr(mcp_server, "_registry", registry)
+    calls = 0
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        nonlocal calls
+        calls += 1
+        return output(text="ok")
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    chart = await mcp_server.ea_create_chart(
+        "demo",
+        "Example",
+        sql="SELECT AI.MAP(x, 'Summarize') AS result FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
+    )
+    assert "exceeded its model evaluation limit" in json.loads(chart)["error"]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_initial_agent_stream_disconnect_removes_mcp_config(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from autopsy import agent
+
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_api_key="test")
+    store = DatasetStore("demo", str(tmp_path / "demo"))
+    runner = agent.ClaudeCodeAgentRunner(
+        cfg, ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    )
+    monkeypatch.setattr(agent.shutil, "which", lambda command: f"/unused/{command}")
+    monkeypatch.setattr(agent.tempfile, "tempdir", str(tmp_path))
+
+    stream = runner.chat_stream(store, message="Hi")
+    assert (await anext(stream))["type"] == "status"
+    assert list(tmp_path.glob("tmp*.json"))
+    await stream.aclose()
+    assert not list(tmp_path.glob("tmp*.json"))

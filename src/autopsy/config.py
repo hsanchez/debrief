@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +22,21 @@ class Settings(BaseSettings):
     quail_model: str = "qwen4-35b-a3b-fp8"
     quail_device: str = "h100-sxm"
     quail_max_tokens: int = 48
+
+    # Provider-backed trace inference. Existing Quail configurations still work.
+    inference_provider: Literal["openai", "anthropic", "vertex", "openai-compatible"] | None = None
+    inference_model: str = ""
+    inference_base_url: str | None = None
+    inference_api_key: str | None = None
+    inference_vertex_project: str | None = None
+    inference_vertex_location: str = "global"
+    inference_cache_path: str | None = None
+    inference_concurrency: int = Field(default=4, ge=1)
+    inference_timeout_s: float = Field(default=60, gt=0)
+    inference_sql_timeout_s: float = Field(default=120, gt=0)
+    inference_sql_ai_limit: int = Field(default=500, ge=1)
+    inference_max_tokens: int = Field(default=512, ge=32)
+    inference_json_mode: bool = False
 
     # Open-coding loop tuning
     rerun_debounce_s: float = 2.5

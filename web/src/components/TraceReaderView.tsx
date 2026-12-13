@@ -316,12 +316,12 @@ export function TraceReaderView({
               </div>
             ))}
           </div>
-          <details style={{ marginTop: 10 }}>
-            <summary>Inspect compiled Quail AI.MAP query</summary>
+          {promptSql && <details style={{ marginTop: 10 }}>
+            <summary>Inspect compiled AI-SQL query</summary>
             <pre className="code-block" style={{ marginTop: 8, fontSize: 11 }}>
               {promptSql.replace(/\{0\}[ \t]*\n+[ \t]*/g, "{0} ")}
             </pre>
-          </details>
+          </details>}
         </div>
       )}
 

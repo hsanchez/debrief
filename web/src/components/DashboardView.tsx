@@ -475,7 +475,7 @@ export function DashboardView({
                 </div>
               ))}
 
-              {/* Live Quail GPU AI-SQL progress + streaming row preview */}
+              {/* Live SQL progress + streaming row preview */}
               {sqlProgress && (
                 <div
                   className="filter-box"
@@ -499,12 +499,12 @@ export function DashboardView({
                     )}
                     <strong style={{ fontSize: 11.5 }}>
                       {sqlProgress.status === "running"
-                        ? "Quail GPU · running query…"
+                        ? "SQL · running query…"
                         : sqlProgress.status === "streaming"
-                          ? "Quail GPU · streaming rows…"
+                          ? "SQL · streaming rows…"
                           : sqlProgress.status === "error"
-                            ? "Quail GPU · query error"
-                            : "Quail GPU · completed"}
+                            ? "SQL · query error"
+                            : "SQL · completed"}
                     </strong>
                     <span className="soft">
                       {sqlProgress.total_rows > 0

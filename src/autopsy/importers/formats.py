@@ -16,6 +16,10 @@ def _to_str(val: Any) -> str:
     return json.dumps(val, ensure_ascii=False)
 
 
+def _dict_or_empty(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _outcome_from_scores(scores: Any) -> tuple[str, float | None]:
     if isinstance(scores, dict):
         vals = [v for v in scores.values() if isinstance(v, (int, float))]
@@ -23,7 +27,11 @@ def _outcome_from_scores(scores: Any) -> tuple[str, float | None]:
             avg = sum(vals) / len(vals)
             return ("pass" if avg >= 0.5 else "fail"), float(avg)
     elif isinstance(scores, list):
-        nums = [s.get("value") for s in scores if isinstance(s, dict) and isinstance(s.get("value"), (int, float))]
+        nums = [
+            value
+            for score in scores
+            if isinstance(score, dict) and isinstance(value := score.get("value"), (int, float))
+        ]
         if nums:
             avg = sum(nums) / len(nums)
             return ("pass" if avg >= 0.5 else "fail"), float(avg)
@@ -33,7 +41,9 @@ def _outcome_from_scores(scores: Any) -> tuple[str, float | None]:
 def parse_langfuse(records: list[dict[str, Any]]) -> list[RawTrace]:
     traces: list[RawTrace] = []
     for idx, rec in enumerate(records):
-        tr = rec.get("trace") if isinstance(rec.get("trace"), dict) else rec
+        tr = rec.get("trace")
+        if not isinstance(tr, dict):
+            tr = rec
         obs_list = rec.get("observations") or tr.get("observations") or []
         scores = rec.get("scores") or tr.get("scores") or []
         outcome, reward = _outcome_from_scores(scores)
@@ -54,7 +64,7 @@ def parse_langfuse(records: list[dict[str, Any]]) -> list[RawTrace]:
             otype = str(obs.get("type") or "SPAN").upper()
             oname = str(obs.get("name") or otype.lower())
             model = model or str(obs.get("model") or "")
-            usage = obs.get("usage") if isinstance(obs.get("usage"), dict) else {}
+            usage = _dict_or_empty(obs.get("usage"))
             tin = int(usage.get("input") or usage.get("promptTokens") or 0)
             tout = int(usage.get("output") or usage.get("completionTokens") or 0)
             tokens_in += tin
@@ -97,7 +107,7 @@ def parse_langfuse(records: list[dict[str, Any]]) -> list[RawTrace]:
             turn_num += 1
             spans.append(RawSpan(turn_number=turn_num, kind="assistant", content=_to_str(tr["output"])))
 
-        meta = tr.get("metadata") if isinstance(tr.get("metadata"), dict) else {}
+        meta = _dict_or_empty(tr.get("metadata"))
         traces.append(
             RawTrace(
                 external_id=str(tr.get("id") or f"lf_{idx}"),
@@ -123,8 +133,8 @@ def parse_braintrust(records: list[dict[str, Any]]) -> list[RawTrace]:
     for idx, rec in enumerate(records):
         scores = rec.get("scores") or {}
         outcome, reward = _outcome_from_scores(scores)
-        meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
-        metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+        meta = _dict_or_empty(rec.get("metadata"))
+        metrics = _dict_or_empty(rec.get("metrics"))
         spans: list[RawSpan] = []
         turn_num = 0
 
@@ -133,7 +143,7 @@ def parse_braintrust(records: list[dict[str, Any]]) -> list[RawTrace]:
                 if not isinstance(sp, dict):
                     continue
                 turn_num += 1
-                sp_attr = sp.get("span_attributes") if isinstance(sp.get("span_attributes"), dict) else {}
+                sp_attr = _dict_or_empty(sp.get("span_attributes"))
                 sp_type = str(sp_attr.get("type") or sp.get("type") or "span").lower()
                 sp_name = str(sp_attr.get("name") or sp.get("name") or sp_type)
                 is_err = bool(sp.get("error"))
@@ -235,7 +245,9 @@ def parse_generic_jsonl(records: list[dict[str, Any]]) -> list[RawTrace]:
                 for tc in m.get("tool_calls") or []:
                     if not isinstance(tc, dict):
                         continue
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        fn = tc
                     spans.append(
                         RawSpan(
                             turn_number=max(1, turn_num),
@@ -269,7 +281,7 @@ def parse_generic_jsonl(records: list[dict[str, Any]]) -> list[RawTrace]:
         elif not raw_outcome and isinstance(reward, (int, float)):
             raw_outcome = "pass" if reward > 0 else "fail"
 
-        meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+        meta = _dict_or_empty(rec.get("metadata"))
         traces.append(
             RawTrace(
                 external_id=str(rec.get("id") or rec.get("trace_id") or rec.get("session_id") or f"row_{idx}"),

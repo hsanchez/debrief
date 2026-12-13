@@ -79,6 +79,8 @@ export default function App() {
     quail_endpoint: string;
     quail_model: string;
     quail_device: string;
+    inference_provider: string | null;
+    inference_model: string;
   } | null>(null);
   const [draftCharts, setDraftCharts] = useState<DraftChart[]>([]);
   const [sqlProgress, setSqlProgress] = useState<SqlProgressEvent | null>(null);
@@ -357,13 +359,13 @@ export default function App() {
   };
 
   const handleStartCoding = async () => {
-    if (health?.backend === "unconfigured") {
+    if (health?.backend === "unconfigured" && !health.inference_provider) {
       setGpuModalOpen(true);
       return;
     }
     setCodingBusy(true);
     setStoppingRun(false);
-    setLiveStatus("starting Quail open coding…");
+    setLiveStatus("Starting open coding…");
     setLiveDrawerOpen(true);
     try {
       await api.startOpenCoding(dataset, "open_code_uncoded");
@@ -375,7 +377,7 @@ export default function App() {
 
   const handleStopRun = async () => {
     setStoppingRun(true);
-    setLiveStatus("cancelling Quail query…");
+    setLiveStatus("Cancelling analysis…");
     try {
       await api.cancelRun(dataset);
       setActiveRun((prev) => (prev && prev.status === "running" ? { ...prev, status: "cancelled" } : prev));
@@ -463,7 +465,12 @@ export default function App() {
           </button>
         )}
         <div style={{ flex: 1 }} />
-        {health && (
+        {health?.inference_provider && (
+          <span title={"Trace inference provider: " + health.inference_provider}>
+            {health.inference_model || health.inference_provider}
+          </span>
+        )}
+        {health && !health.inference_provider && (
           <button
             className="btn btn-sm"
             onClick={() => setGpuModalOpen(true)}
@@ -495,7 +502,7 @@ export default function App() {
               borderColor: "#c41230",
             }}
           >
-            {stoppingRun ? "Stopping…" : "Stop Quail query"}
+            {stoppingRun ? "Stopping…" : "Stop analysis"}
           </button>
         ) : (
           <button className="btn btn-sm btn-primary" onClick={() => void handleStartCoding()}>
@@ -550,12 +557,12 @@ export default function App() {
           <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <strong className="mono" style={{ fontSize: 12, color: "var(--ink-em)" }}>
               {activeRun.status === "running"
-                ? `Quail ${activeRun.run_type.replaceAll("_", " ")} running`
+                ? `${activeRun.run_type.replaceAll("_", " ")} running`
                 : activeRun.status === "succeeded"
-                  ? `Quail ${activeRun.run_type.replaceAll("_", " ")} finished`
+                  ? `${activeRun.run_type.replaceAll("_", " ")} finished`
                   : activeRun.status === "cancelled"
-                    ? `Quail ${activeRun.run_type.replaceAll("_", " ")} stopped`
-                    : `Quail ${activeRun.run_type.replaceAll("_", " ")} failed`}
+                    ? `${activeRun.run_type.replaceAll("_", " ")} stopped`
+                    : `${activeRun.run_type.replaceAll("_", " ")} failed`}
             </strong>
             <span className="mono muted" style={{ fontSize: 12 }}>
               {activeRun.completed_rows} / {activeRun.total_rows} traces (
@@ -805,7 +812,7 @@ export default function App() {
             )}
             {openCodes.length === 0 ? (
               <p className="muted" style={{ fontSize: 12.5 }}>
-                No open codes yet. Click "Run Open Coding" to start Quail.
+                No open codes yet. Click "Run Open Coding" to analyze traces.
               </p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

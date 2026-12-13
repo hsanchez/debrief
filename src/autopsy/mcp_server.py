@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Mapping
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -18,8 +20,10 @@ except ImportError:
 from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
 from autopsy.config import get_settings, load_saved_connection
 from autopsy.importers import import_path_into_store
+from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.quail_exec import QuailExecutor, is_ai_sql
+from autopsy.schemas import ClassificationRequest
 from autopsy.store import StoreRegistry
 
 mcp = _MCPServer("autopsy")
@@ -29,12 +33,17 @@ load_saved_connection(_settings)
 _registry = StoreRegistry(_settings.storage_uri)
 _bus = EventBus()
 _executor = QuailExecutor(_settings)
-_loop = ErrorAnalysisLoop(_settings, _executor, _bus)
+_inference = ProviderExecutor(_settings)
+_loop = ErrorAnalysisLoop(_settings, _inference if _settings.inference_provider else _executor, _bus)
 
 
 def _remote_base() -> str | None:
     url = os.environ.get("AUTOPSY_URL", "").strip().rstrip("/")
     return url or None
+
+
+def _api_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {_settings.api_token}"} if _settings.api_token else {}
 
 
 def _ui_link(path: str) -> str:
@@ -46,7 +55,7 @@ def _ui_link(path: str) -> str:
 def ea_list_datasets() -> str:
     """List all LanceDB datasets available in autopsy."""
     if _remote_base():
-        r = httpx.get(f"{_remote_base()}/d.json", timeout=15)
+        r = httpx.get(f"{_remote_base()}/d.json", headers=_api_headers(), timeout=15)
         r.raise_for_status()
         return r.text
     return json.dumps({"datasets": _registry.list_datasets()}, indent=2)
@@ -134,7 +143,7 @@ async def ea_start_open_coding(
     limit: int | None = None,
     dry_run: bool = False,
 ) -> str:
-    """Run Quail open coding over traces using current analyst notes (mode: uncoded_first | refresh_all; dry_run=True shows explain cost preview)."""
+    """Run model-backed open coding over traces using current analyst notes (mode: uncoded_first | refresh_all; dry_run=True shows explain cost preview)."""
     ds = _registry.get_dataset(dataset)
     run = await _loop.start_open_coding_run(
         ds, mode=mode, limit=limit, dry_run=dry_run, await_completion=True
@@ -174,7 +183,7 @@ async def ea_merge_axial_codes(
 
 @mcp.tool()
 async def ea_apply_axial_codes(dataset: str) -> str:
-    """Run Quail to apply all active Axial Codes across every trace's open code + evidence span/message window."""
+    """Use the configured model to apply all active Axial Codes across every trace's open code + evidence span/message window."""
     ds = _registry.get_dataset(dataset)
     res = await _loop.apply_axial_codes_with_quail(ds)
     return json.dumps(res, indent=2, default=str)
@@ -182,7 +191,7 @@ async def ea_apply_axial_codes(dataset: str) -> str:
 
 @mcp.tool()
 async def ea_compare_traces(dataset: str, left_trace_id: str, right_trace_id: str) -> str:
-    """Compare two traces side-by-side with structural turn alignment + Quail AI.MAP semantic divergence."""
+    """Compare two traces side-by-side with structural alignment and model-backed semantic divergence."""
     ds = _registry.get_dataset(dataset)
     left = ds.get_trace_detail(left_trace_id)
     right = ds.get_trace_detail(right_trace_id)
@@ -206,7 +215,7 @@ async def ea_compare_traces(dataset: str, left_trace_id: str, right_trace_id: st
 async def _emit_sql_progress(dataset: str, payload: dict[str, Any]) -> None:
     base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
+        async with httpx.AsyncClient(timeout=2.5, headers=_api_headers()) as client:
             await client.post(
                 f"{base}/api/v1/datasets/{dataset}/ui/sql-progress",
                 json=payload,
@@ -268,25 +277,33 @@ def _estimate_ai_sql_rows(ds: Any, sql: str, fallback: int) -> int:
 
 @mcp.tool()
 async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
-    """Execute unified DataFusion SQL (0 GPU) or Quail AI-SQL (GPU, set dry_run=True for explain preview) over a dataset."""
+    """Execute SQL or AI-SQL over a dataset. Use dry_run=True to see the query plan."""
     import time
 
     try:
         ds = _registry.get_dataset(dataset)
-        if is_ai_sql(sql):
-            load_saved_connection(_settings, force=not bool(_settings.quail_endpoint))
-            tbls = ds.build_quail_tables(sql)
+        if _settings.inference_provider or is_ai_sql(sql):
+            if _settings.inference_provider:
+                executor = _inference
+                engine = "sqlite"
+                tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
+                model_name = _settings.inference_model
+                total_rows = 0
+            else:
+                executor = _executor
+                engine = "quail"
+                load_saved_connection(_settings, force=not bool(_settings.quail_endpoint))
+                tbls = ds.build_quail_tables(sql)
+                model_name = _settings.quail_model
+                fallback_rows = max((t.num_rows for t in tbls.values()), default=0)
+                aggregates = bool(re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE))
+                total_rows = 0 if aggregates else _estimate_ai_sql_rows(ds, sql, fallback_rows)
             if dry_run:
-                explain = _executor.explain(sql, tbls)
-                return json.dumps({"engine": "quail", "explain": explain.__dict__}, indent=2)
+                explain = executor.explain(sql, tbls)
+                return json.dumps({"engine": engine, "explain": explain.__dict__}, indent=2)
 
-            qid = f"{dataset}:mcp_sql:{int(time.time() * 1000)}"
+            qid = f"{dataset}:mcp_sql:{uuid4().hex}"
             t0 = time.monotonic()
-            fallback_rows = max((t.num_rows for t in tbls.values()), default=0)
-            aggregates = bool(re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE))
-            # Aggregates emit only their few output rows at the end, so a row count is meaningless.
-            total_rows = 0 if aggregates else _estimate_ai_sql_rows(ds, sql, fallback_rows)
-            model_name = _settings.quail_model
             rows: list[dict[str, Any]] = []
 
             async def _heartbeat() -> None:
@@ -309,7 +326,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
             heartbeat = asyncio.create_task(_heartbeat())
             last_emit = 0.0
             try:
-                async for batch, _ in _executor.execute_stream(
+                async for batch, _ in executor.execute_stream(
                     query_id=qid, sql=sql, tables=tbls, batch_rows=64, task_kind="sql"
                 ):
                     rows.extend(batch)
@@ -367,7 +384,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
             summary: dict[str, Any] = {"total_rows": len(rows)}
             if rows:
                 cols = list(rows[0].keys())
-                val_counts: dict[str, dict[str, int]] = {}
+                val_counts: dict[str, Mapping[str, int | float]] = {}
                 bool_cols: list[str] = []
                 group_cols = [c for c in ("model", "domain", "outcome", "status", "persona") if c in cols]
                 for c in cols:
@@ -407,7 +424,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
 
             return json.dumps(
                 {
-                    "engine": "quail",
+                    "engine": engine,
                     "total_rows": len(rows),
                     "elapsed_s": round(time.monotonic() - t0, 1),
                     "summary": summary,
@@ -418,10 +435,23 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                 default=str,
             )
 
-        cols, rows = ds.execute_datafusion_sql(sql)
+        cols, rows = ds.execute_datafusion_sql(sql, inference_labels=_inference.labels_for_sql(dataset, sql))
         return json.dumps({"engine": "datafusion", "columns": cols, "rows": rows[:200]}, indent=2, default=str)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, indent=2)
+
+
+@mcp.tool()
+async def ea_classify_rows(
+    dataset: str, sql: str, labels: dict[str, str], limit: int = 100, dry_run: bool = False
+) -> str:
+    """Classify SQL-selected row_id and input_text values. Query inference_labels by the returned run_id."""
+    try:
+        request = ClassificationRequest(sql=sql, labels=labels, limit=limit, dry_run=dry_run)
+        result = await _inference.classify(_registry.get_dataset(dataset), request)
+        return json.dumps(result)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)})
 
 
 @mcp.tool()
@@ -455,7 +485,7 @@ def ea_show_in_ui(
 
     base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
     try:
-        r = httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json=payload, timeout=10)
+        r = httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json=payload, headers=_api_headers(), timeout=10)
         r.raise_for_status()
         return r.text
     except Exception as exc:
@@ -504,8 +534,11 @@ async def ea_create_chart(
     When pin=False, the chart appears as a live draggable card ready to drop onto the Dashboard.
     """
     ds = _registry.get_dataset(dataset)
+    extra_labels = _inference.labels_for_sql(dataset, sql) if rows is None and not _settings.inference_provider else None
     uses_trace_analysis = (
         rows is None
+        and extra_labels is None
+        and not (_settings.inference_provider and sql.strip())
         and (x == "count" or x in _TRACE_ANALYSIS_COLS)
         and (y == "count" or y in _TRACE_ANALYSIS_COLS)
         and (not color or color in _TRACE_ANALYSIS_COLS)
@@ -533,9 +566,21 @@ async def ea_create_chart(
             mark["sort"] = {"y": "-x"}
     elif not uses_trace_analysis and sql.strip():
         try:
-            _, raw_rows = ds.execute_datafusion_sql(sql)
+            if _settings.inference_provider:
+                raw_rows = []
+                async for batch, _ in _inference.execute_stream(
+                    query_id=f"{dataset}:chart:{uuid4().hex}", sql=sql,
+                    tables=await asyncio.to_thread(_inference.query_tables, ds, sql), task_kind="sql",
+                ):
+                    raw_rows.extend(batch)
+            else:
+                _, raw_rows = ds.execute_datafusion_sql(
+                    sql, inference_labels=extra_labels
+                )
             inline_rows = json.loads(json.dumps(raw_rows[:500], default=str))
-        except Exception:
+        except Exception as exc:
+            if _settings.inference_provider:
+                return json.dumps({"error": str(exc)})
             inline_rows = []
         if color and inline_rows and color in inline_rows[0]:
             inline_rows.sort(key=lambda r: str(r.get(color, "")))
@@ -589,7 +634,7 @@ async def ea_create_chart(
     if pin:
         saved = await ds.save_pinned_chart(title=title, sql=sql, mosaic_spec=spec, description=description)
         try:
-            httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json={"tab": "dashboard"}, timeout=10)
+            httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json={"tab": "dashboard"}, headers=_api_headers(), timeout=10)
         except Exception:
             pass
         return json.dumps({"pinned": True, "chart": saved}, indent=2)
@@ -598,6 +643,7 @@ async def ea_create_chart(
         httpx.post(
             f"{base}/api/v1/datasets/{dataset}/ui/focus",
             json={"tab": "dashboard", "preview_chart": preview},
+            headers=_api_headers(),
             timeout=10,
         )
     except Exception:

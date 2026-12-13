@@ -444,8 +444,7 @@ class QuailExecutor:
             cfg = quail.EngineConfig(model=self.settings.quail_model, device=self.settings.quail_device)
             with quail.Session(config=cfg) as session:
                 for name, tbl in tables.items():
-                    id_col = _table_id_col(tbl)
-                    session.register(name, tbl, id_col=id_col)
+                    session.register(name, tbl, id_col=_table_id_col(tbl) or "")
                 plan_text = str(session.sql(sql).explain())
             return ExplainSummary(
                 plan_text=plan_text,
@@ -630,7 +629,8 @@ class QuailExecutor:
 
             session = self._get_local_session()
             session.catalog = Catalog()
-            session.datafusion = _quail_native.DataFusionContext()
+            # Quail exposes the native context through its extension module at runtime.
+            session.datafusion = getattr(_quail_native, "DataFusionContext")()
             for name, tbl in tables.items():
                 id_col = _table_id_col(tbl) or ""
                 await asyncio.to_thread(session.register, name, tbl, id_col=id_col)

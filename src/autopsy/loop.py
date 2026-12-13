@@ -150,11 +150,11 @@ class PromptCompiler:
 
         preds = []
         for a in active:
-            slug = a["slug"]
+            name = a["name"].replace("'", "''")
             desc = (a.get("definition") or a["name"]).replace("'", "''")
-            preds.append(
-                f"       AI.IF(PROMPT('Does this trace window exhibit \"{a['name']}\" ({desc})? {{0}}', t.span_window)) AS ax_{slug}"
-            )
+            alias = ("ax_" + a["slug"]).replace('"', '""')
+            question = f'Does this trace window exhibit "{name}" ({desc})? {{0}}'
+            preds.append(f"       AI.IF(PROMPT('{question}', t.span_window)) " f'AS "{alias}"')
         pred_sql = ",\n".join(preds)
         return f"SELECT t.trace_id,\n{pred_sql}\nFROM coding_windows t;"
 
@@ -192,7 +192,7 @@ class ErrorAnalysisLoop:
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.inference_max_tokens if self.settings.inference_provider else self.settings.quail_max_tokens
         )
         explain_dict: dict[str, Any] = {
             "plan_text": "",
@@ -200,8 +200,8 @@ class ErrorAnalysisLoop:
             "estimated_tokens": 0,
             "estimated_wall_s": 0.0,
             "estimated_usd": 0.0,
-            "model": self.settings.quail_model,
-            "device": self.settings.quail_device,
+            "model": self.settings.inference_model if self.settings.inference_provider else self.settings.quail_model,
+            "device": self.settings.inference_provider or self.settings.quail_device,
             "backend": self.executor.backend_mode,
         }
         if include_explain:
@@ -217,10 +217,7 @@ class ErrorAnalysisLoop:
                 "device": explain.device,
                 "backend": explain.backend,
             }
-        return {
-            **compiled,
-            "explain": explain_dict,
-        }
+        return {**compiled, "explain": explain_dict}
 
     def schedule_open_coding_after_note_change(self, store: DatasetStore) -> None:
         """Debounce note edits (2.5 s), cancel stale pass, and continue on uncoded traces first."""
@@ -253,7 +250,9 @@ class ErrorAnalysisLoop:
         if live_id != query_id:
             self.executor.cancel(query_id)
         if not task.done():
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         self._running_tasks.pop(store.slug, None)
         self._active_state.pop(store.slug, None)
         return query_id
@@ -267,13 +266,14 @@ class ErrorAnalysisLoop:
         dry_run: bool = False,
         await_completion: bool = False,
     ) -> dict[str, Any]:
-        # Cancel any stale in-flight open-coding pass on this dataset first
-        await self.cancel_active_run(store)
+        if not dry_run:
+            self.executor.require_available()
+            await self.cancel_active_run(store)
 
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.inference_max_tokens if self.settings.inference_provider else self.settings.quail_max_tokens
         )
         pv = await store.add_prompt_version({"kind": "open_code", **compiled})
 
@@ -307,8 +307,8 @@ class ErrorAnalysisLoop:
             "prompt_version_id": pv["prompt_version_id"],
             "quail_query_id": query_id,
             "run_type": "open_code_uncoded" if mode == "uncoded_first" else "open_code_refresh",
-            "model": self.settings.quail_model,
-            "device": self.settings.quail_device,
+            "model": explain.model,
+            "device": explain.device,
             "status": "succeeded" if dry_run else "running",
             "total_rows": len(target_rows),
             "completed_rows": 0,
@@ -325,7 +325,6 @@ class ErrorAnalysisLoop:
         await store.upsert_run(run_row)
         if dry_run:
             return run_row
-        self.executor.require_available()
 
         async def _execute() -> None:
             completed = 0
@@ -384,7 +383,7 @@ class ErrorAnalysisLoop:
                     if not batch_rows:
                         _remember(last_metrics)
                         continue
-                    fresh_for_batch: list[dict[str, Any]] = []
+                    fresh_for_batch: dict[str, dict[str, Any]] = {}
                     for r in batch_rows:
                         tid = r.get("trace_id") or ""
                         if not tid or r.get("state") == "no_issue":
@@ -395,22 +394,20 @@ class ErrorAnalysisLoop:
                             ev_t > 0 and (prev.get("evidence_turn", 0) == 0 or ev_t < prev["evidence_turn"])
                         ):
                             coded_traces[tid] = r
-                            fresh_for_batch.append(
-                                {
-                                    "run_id": run_id,
-                                    "prompt_version_id": pv["prompt_version_id"],
-                                    "trace_id": tid,
-                                    "state": r.get("state", "coded"),
-                                    "raw_code": r.get("raw_code", ""),
-                                    "explanation": r.get("explanation", ""),
-                                    "evidence_turn": ev_t,
-                                    "evidence_quote": r.get("evidence_quote", ""),
-                                }
-                            )
+                            fresh_for_batch[tid] = {
+                                "run_id": run_id,
+                                "prompt_version_id": pv["prompt_version_id"],
+                                "trace_id": tid,
+                                "state": r.get("state", "coded"),
+                                "raw_code": r.get("raw_code", ""),
+                                "explanation": r.get("explanation", ""),
+                                "evidence_turn": ev_t,
+                                "evidence_quote": r.get("evidence_quote", ""),
+                            }
                     if not fresh_for_batch:
                         _remember(last_metrics)
                         continue
-                    stamped = await store.append_code_batch(fresh_for_batch)
+                    stamped = await store.append_code_batch(list(fresh_for_batch.values()))
                     completed = len(coded_traces)
                     _remember(last_metrics)
                     self.bus.publish(
@@ -598,7 +595,7 @@ class ErrorAnalysisLoop:
                                 "trace_id": row["trace_id"],
                                 "axial_code_id": m["axial_code_id"],
                                 "axial_slug": m["axial_slug"],
-                                "source": "quail_if",
+                                "source": "model_inference" if self.settings.inference_provider else "quail_if",
                                 "run_id": run_id,
                                 "confidence": m.get("confidence", 0.92),
                                 "evidence_turn": m.get("evidence_turn", 0),
@@ -621,8 +618,8 @@ class ErrorAnalysisLoop:
             "prompt_version_id": "",
             "quail_query_id": query_id,
             "run_type": "axial_apply",
-            "model": self.settings.quail_model,
-            "device": self.settings.quail_device,
+            "model": explain.model,
+            "device": explain.device,
             "status": "succeeded",
             "total_rows": len(windows),
             "completed_rows": len(windows),
@@ -733,8 +730,8 @@ class ErrorAnalysisLoop:
             "prompt_version_id": "",
             "quail_query_id": query_id,
             "run_type": "divergence",
-            "model": self.settings.quail_model,
-            "device": self.settings.quail_device,
+            "model": self.settings.inference_model if self.settings.inference_provider else self.settings.quail_model,
+            "device": self.settings.inference_provider or self.settings.quail_device,
             "status": "succeeded",
             "total_rows": len(pairs),
             "completed_rows": len(results),

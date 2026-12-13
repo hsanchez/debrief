@@ -85,13 +85,15 @@ def parse_openclaw_jsonl(
         role = str(msg.get("role") or "")
         content = msg.get("content")
 
-        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-        if not meta.get("input_tokens"):
-            tokens_in += int(usage.get("input") or 0)
-        if not meta.get("output_tokens"):
-            tokens_out += int(usage.get("output") or 0)
-        cost_obj = usage.get("cost") if isinstance(usage.get("cost"), dict) else {}
-        cost_usd += float(cost_obj.get("total") or 0.0)
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            if not meta.get("input_tokens"):
+                tokens_in += int(usage.get("input") or 0)
+            if not meta.get("output_tokens"):
+                tokens_out += int(usage.get("output") or 0)
+            cost = usage.get("cost")
+            if isinstance(cost, dict):
+                cost_usd += float(cost.get("total") or 0.0)
 
         if role == "user":
             txt = _join_content_text(content).strip()
@@ -141,7 +143,9 @@ def parse_openclaw_jsonl(
         elif role == "toolResult":
             cid = str(msg.get("toolCallId") or "")
             tname = str(msg.get("toolName") or "tool")
-            details = msg.get("details") if isinstance(msg.get("details"), dict) else {}
+            details = msg.get("details")
+            if not isinstance(details, dict):
+                details = {}
             exit_code = int(details.get("exitCode") or 0)
             is_err = bool(msg.get("isError")) or (exit_code != 0)
             lat = int(details.get("durationMs") or 0)

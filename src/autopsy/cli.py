@@ -46,6 +46,7 @@ def serve(
         f"({cfg.quail_model})"
     )
 
+    cfg.host, cfg.port = host, port
     fastapi_app = create_app(cfg)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
@@ -227,6 +228,8 @@ def push_cmd(
         console.print(f"[red]Path not found:[/red] {p}")
         raise typer.Exit(code=1)
 
+    token = get_settings().api_token
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     endpoint = f"{url.rstrip('/')}/api/v1/datasets/{dataset}/import?scrub_secrets={str(not no_scrub).lower()}"
     if p.is_dir():
         buf = io.BytesIO()
@@ -239,9 +242,9 @@ def push_cmd(
         if count == 0:
             console.print("[yellow]No .jsonl/.json/.txt trace files found.[/yellow]")
             raise typer.Exit(code=1)
-        resp = httpx.post(endpoint, files={"files": (f"{p.name}.zip", buf.getvalue(), "application/zip")}, timeout=120)
+        resp = httpx.post(endpoint, files={"files": (f"{p.name}.zip", buf.getvalue(), "application/zip")}, headers=headers, timeout=120)
     else:
-        resp = httpx.post(endpoint, files={"files": (p.name, p.read_bytes())}, timeout=120)
+        resp = httpx.post(endpoint, files={"files": (p.name, p.read_bytes())}, headers=headers, timeout=120)
 
     resp.raise_for_status()
     console.print(f"Uploaded to [bold]{dataset}[/bold] at {url}: {resp.json()}")

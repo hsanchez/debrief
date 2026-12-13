@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -236,9 +236,21 @@ async def _iter_stream_lines(stream: asyncio.StreamReader) -> AsyncIterator[byte
 
 
 
-def build_agent_context(store: DatasetStore, panel_path: str | None = None) -> str:
+def build_agent_context(
+    store: DatasetStore, panel_path: str | None = None, *, use_provider: bool = False
+) -> str:
     """Return the first-turn agent prompt: the dataset's real tables, then query rules."""
     schema = "\n".join(f"- `{t}`: {', '.join(cols)}" for t, cols in store.describe_tables().items())
+    if use_provider:
+        return (
+            f"[autopsy context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
+            f"Use ea_run_sql to query these tables with SQLite and AI functions.\n{schema}\n\n"
+            "Use ordinary SQL filters first. For semantic judgments, use AI.IF(PROMPT(...)), "
+            "AI.CLASSIFY(input, ['label_a', 'label_b']), or AI.MAP(input, instruction, max_tokens). "
+            "Select only the necessary trace text and include a neutral label for classification. "
+            "Use dry_run=True to inspect the SQLite plan, and check examples before interpreting counts. "
+            "Use ea_create_chart to display useful aggregates.\n\n"
+        )
     return (
         f"[autopsy context: dataset='{store.slug}'"
         + (f", currently viewing='{panel_path}'" if panel_path else "")
@@ -312,7 +324,7 @@ class ClaudeCodeAgentRunner:
         session_id: str | None = None,
         panel_path: str | None = None,
         server_origin: str | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream live text deltas, tool calls, and session_id from local `claude -p --output-format stream-json`."""
         claude_bin = shutil.which("claude")
         if not claude_bin:
@@ -338,10 +350,20 @@ class ClaudeCodeAgentRunner:
             "AUTOPSY_QUAIL_MODEL": self.settings.quail_model,
             "AUTOPSY_QUAIL_DEVICE": self.settings.quail_device,
         }
+        if self.settings.api_token:
+            mcp_env["AUTOPSY_API_TOKEN"] = self.settings.api_token
         if self.settings.quail_endpoint:
             mcp_env["AUTOPSY_QUAIL_ENDPOINT"] = self.settings.quail_endpoint
         if self.settings.quail_server_token:
             mcp_env["AUTOPSY_QUAIL_SERVER_TOKEN"] = self.settings.quail_server_token
+
+        for name in type(self.settings).model_fields:
+            if name.startswith("inference_") and (value := getattr(self.settings, name)) is not None:
+                mcp_env[f"AUTOPSY_{name.upper()}"] = str(value)
+        if self.settings.inference_provider == "openai" and self.settings.openai_api_key:
+            mcp_env["AUTOPSY_OPENAI_API_KEY"] = self.settings.openai_api_key
+        if self.settings.inference_provider == "anthropic" and self.settings.anthropic_api_key:
+            mcp_env["AUTOPSY_ANTHROPIC_API_KEY"] = self.settings.anthropic_api_key
 
         mcp_config = {
             "mcpServers": {
@@ -352,7 +374,7 @@ class ClaudeCodeAgentRunner:
             }
         }
 
-        context_prefix = build_agent_context(store, panel_path)
+        context_prefix = build_agent_context(store, panel_path, use_provider=bool(self.settings.inference_provider))
         full_prompt = message if session_id else (context_prefix + message)
 
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
@@ -378,7 +400,6 @@ class ClaudeCodeAgentRunner:
         if session_id:
             cmd.extend(["--resume", session_id])
 
-        yield {"type": "status", "status": "starting Claude…"}
         proc: asyncio.subprocess.Process | None = None
         streamed_any_delta = False
         need_paragraph_break = False
@@ -387,6 +408,7 @@ class ClaudeCodeAgentRunner:
         last_status = ""
 
         try:
+            yield {"type": "status", "status": "starting Claude…"}
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -456,8 +478,8 @@ class ClaudeCodeAgentRunner:
                             continue
                         if blk.get("type") == "tool_use" and blk.get("name"):
                             tool_name = str(blk["name"]).replace("mcp__autopsy__", "")
-                            inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                            sql = inp.get("sql")
+                            inp = blk.get("input")
+                            sql = inp.get("sql") if isinstance(inp, dict) else None
                             if isinstance(sql, str) and sql.strip():
                                 yield {"type": "tool_sql", "name": tool_name, "sql": sql.strip()}
                             last_status = f"running {tool_name}…"

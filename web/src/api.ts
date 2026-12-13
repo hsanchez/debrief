@@ -27,6 +27,8 @@ export const api = {
       quail_endpoint: string;
       quail_model: string;
       quail_device: string;
+      inference_provider: string | null;
+      inference_model: string;
     }>("/api/health"),
 
   getQuailStatus: () =>

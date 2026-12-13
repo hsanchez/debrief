@@ -134,7 +134,7 @@ export function AxialCodesView({
             title={
               activeCount === 0
                 ? "Group and accept at least one axial code before tagging traces"
-                : "Runs Quail over every trace using the active axial code definitions below"
+                : "Analyzes every trace using the active axial code definitions below"
             }
             onClick={handleTagAll}
           >

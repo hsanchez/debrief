@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
+from starlette.middleware.base import RequestResponseEndpoint
 
 from autopsy.agent import (
     ClaudeCodeAgentRunner,
@@ -37,11 +38,13 @@ from autopsy.config import (
 )
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers import import_text_into_store, import_zip_bytes_into_store
+from autopsy.inference import InferenceError, ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
 from autopsy.quail_exec import QuailExecutor, QuailUnavailableError, is_ai_sql
 from autopsy.schemas import (
     AgentChatRequest,
+    ClassificationRequest,
     CreateAnnotationRequest,
     CreateAxialCodeRequest,
     CreateDatasetRequest,
@@ -56,6 +59,7 @@ from autopsy.schemas import (
     UpdateAnnotationRequest,
     UpdateAxialCodeRequest,
 )
+from autopsy.sqlite_engine import SQLiteQueryError
 from autopsy.store import StoreRegistry
 
 
@@ -118,7 +122,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     registry = StoreRegistry(cfg.storage_uri)
     bus = EventBus()
     executor = QuailExecutor(cfg)
-    loop = ErrorAnalysisLoop(cfg, executor, bus)
+    inference = ProviderExecutor(cfg)
+    loop = ErrorAnalysisLoop(cfg, inference if cfg.inference_provider else executor, bus)
     agent = ClaudeCodeAgentRunner(cfg, loop)
     mosaic_pool = MosaicDuckDBPool()
 
@@ -138,9 +143,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    if cfg.inference_provider:
+        loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+        local_bind = cfg.host in loopback_hosts
+
+        @app.middleware("http")
+        async def protect_provider_api(request: Request, call_next: RequestResponseEndpoint) -> Response:
+            path = request.url.path
+            if path == "/d" or path.startswith(("/api/", "/d/", "/d.")):
+                origin = request.headers.get("origin")
+                fetch_site = request.headers.get("sec-fetch-site")
+                own_origin = f"{request.url.scheme}://{request.url.netloc}"
+                if (
+                    fetch_site in {"cross-site", "same-site"}
+                    or (origin is not None and origin != own_origin)
+                    or ((origin or fetch_site) and local_bind and request.url.hostname not in loopback_hosts)
+                ):
+                    return JSONResponse(status_code=403, content={"detail": "Cross-origin provider API request."})
+                if not local_bind or cfg.api_token:
+                    supplied = request.headers.get("authorization", "")
+                    if not cfg.api_token or not secrets.compare_digest(
+                        supplied.encode(), f"Bearer {cfg.api_token}".encode()
+                    ):
+                        return JSONResponse(status_code=401, content={"detail": "Valid Autopsy API token required."})
+            return await call_next(request)
+
     @app.exception_handler(QuailUnavailableError)
     async def quail_unavailable_handler(_request: Request, exc: QuailUnavailableError) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(InferenceError)
+    async def inference_error_handler(_request: Request, exc: InferenceError) -> JSONResponse:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    @app.exception_handler(SQLiteQueryError)
+    async def sqlite_error_handler(_request: Request, exc: SQLiteQueryError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -151,6 +189,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "quail_endpoint": cfg.quail_endpoint or "",
             "quail_model": cfg.quail_model,
             "quail_device": cfg.quail_device,
+            "inference_provider": cfg.inference_provider,
+            "inference_model": cfg.inference_model,
         }
 
     # -----------------------------------------------------------------------
@@ -267,28 +307,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/d/{dataset}/sql.{fmt}")
     async def sql_get_view(dataset: str, sql: str, fmt: str = "json", dry_run: bool = False) -> Response:
         ds = registry.get_dataset(dataset)
-        if is_ai_sql(sql):
-            tbls = ds.build_quail_tables(sql)
-            explain = executor.explain(sql, tbls)
+        if cfg.inference_provider or is_ai_sql(sql):
+            sql_executor = inference if cfg.inference_provider else executor
+            engine = "sqlite" if cfg.inference_provider else "quail"
+            tables = (
+                await asyncio.to_thread(inference.query_tables, ds, sql)
+                if cfg.inference_provider
+                else ds.build_quail_tables(sql)
+            )
             if dry_run:
-                return JSONResponse(
-                    {
-                        "engine": "quail",
-                        "explain": explain.__dict__,
-                        "rows": [],
-                    }
-                )
+                explain = sql_executor.explain(sql, tables)
+                return JSONResponse({"engine": engine, "explain": explain.__dict__, "rows": []})
             rows: list[dict[str, Any]] = []
             metrics: dict[str, Any] = {}
-            async for batch, m in executor.execute_stream(
-                query_id=f"{dataset}:sql", sql=sql, tables=tbls, task_kind="sql"
+            async for batch, metrics in sql_executor.execute_stream(
+                query_id=f"{dataset}:sql:{secrets.token_hex(8)}",
+                sql=sql,
+                tables=tables,
+                task_kind="sql",
             ):
                 rows.extend(batch)
-                metrics = m
-            return _serialize_rows(rows, fmt, {"engine": "quail", "metrics": metrics, "rows": rows})
+            return _serialize_rows(rows, fmt, {
+                "engine": engine, "columns": metrics.get("columns", list(rows[0]) if rows else []),
+                "metrics": metrics, "rows": rows,
+            })
 
         try:
-            cols, rows = ds.execute_datafusion_sql(sql)
+            cols, rows = ds.execute_datafusion_sql(sql, inference_labels=inference.labels_for_sql(dataset, sql))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"SQL error: {exc}") from exc
         return _serialize_rows(rows, fmt, {"engine": "datafusion", "columns": cols, "rows": rows})
@@ -296,6 +341,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset}/sql")
     async def sql_post_view(dataset: str, body: SqlRequest) -> Response:
         return await sql_get_view(dataset=dataset, sql=body.sql, fmt="json", dry_run=body.dry_run)
+
+    @app.post("/api/v1/datasets/{dataset}/classify")
+    async def classify(dataset: str, body: ClassificationRequest) -> dict[str, Any]:
+        ds = registry.get_dataset(dataset)
+        try:
+            return await inference.classify(ds, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # -----------------------------------------------------------------------
     # Mutations & Streaming API (/api/v1/...)

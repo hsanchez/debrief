@@ -38,13 +38,16 @@ def parse_claude_code_jsonl(lines: list[dict[str, Any]], source_name: str = "ses
             started_at = ts
 
         etype = entry.get("type")
-        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        msg = entry.get("message")
+        if not isinstance(msg, dict):
+            msg = {}
         if not model and msg.get("model"):
             model = str(msg["model"])
 
-        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-        tokens_in += int(usage.get("input_tokens") or 0)
-        tokens_out += int(usage.get("output_tokens") or 0)
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            tokens_in += int(usage.get("input_tokens") or 0)
+            tokens_out += int(usage.get("output_tokens") or 0)
 
         content = msg.get("content")
         if etype == "user" or msg.get("role") == "user":

@@ -41,7 +41,9 @@ def parse_codex_jsonl(lines: list[dict[str, Any]], source_name: str = "codex") -
         if ts and not started_at:
             started_at = ts
         etype = entry.get("type")
-        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+        payload = entry.get("payload")
+        if not isinstance(payload, dict):
+            payload = entry
 
         if etype == "session_meta":
             session_id = str(payload.get("id") or session_id)
@@ -64,11 +66,12 @@ def parse_codex_jsonl(lines: list[dict[str, Any]], source_name: str = "codex") -
             elif ev_type == "agent_reasoning" and payload.get("text"):
                 spans.append(RawSpan(turn_number=max(1, turn_num), kind="thinking", content=str(payload["text"]), started_at=ts))
             elif ev_type == "token_count":
-                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-                usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
-                tokens_in = max(tokens_in, int(usage.get("input_tokens") or 0))
-                tokens_out = max(tokens_out, int(usage.get("output_tokens") or 0))
-                tokens_reasoning = max(tokens_reasoning, int(usage.get("reasoning_output_tokens") or 0))
+                info = payload.get("info")
+                usage = info.get("total_token_usage") if isinstance(info, dict) else None
+                if isinstance(usage, dict):
+                    tokens_in = max(tokens_in, int(usage.get("input_tokens") or 0))
+                    tokens_out = max(tokens_out, int(usage.get("output_tokens") or 0))
+                    tokens_reasoning = max(tokens_reasoning, int(usage.get("reasoning_output_tokens") or 0))
             continue
 
         # Standard Codex `response_item` entries
@@ -236,8 +239,10 @@ def parse_cursor_jsonl(lines: list[dict[str, Any]], source_name: str = "cursor")
     for entry in lines:
         if not isinstance(entry, dict):
             continue
-        role = str(entry.get("role") or (entry.get("message") or {}).get("role") or "assistant").lower()
-        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+        msg = entry.get("message")
+        if not isinstance(msg, dict):
+            msg = entry
+        role = str(entry.get("role") or msg.get("role") or "assistant").lower()
         content = msg.get("content")
         turn_num += 1
         if isinstance(content, str) and content.strip():

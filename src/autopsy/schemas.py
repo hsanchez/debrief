@@ -159,7 +159,7 @@ TRACE_AXIAL_CODES_SCHEMA = pa.schema(
         pa.field("trace_id", pa.string()),
         pa.field("axial_code_id", pa.string()),
         pa.field("axial_slug", pa.string()),
-        pa.field("source", pa.string()),  # 'human'|'quail_if'|'quail_classify'|'open_code_map'
+        pa.field("source", pa.string()),  # 'human'|'quail_if'|'quail_classify'|'open_code_map'|'model_inference'
         pa.field("run_id", pa.string()),
         pa.field("confidence", pa.float32()),
         pa.field("evidence_turn", pa.int32()),
@@ -267,6 +267,11 @@ class MergeAxialCodesRequest(BaseModel):
 class SqlRequest(BaseModel):
     sql: str = Field(min_length=1)
     dry_run: bool = False
+
+
+class ClassificationRequest(SqlRequest):
+    labels: dict[str, str] = Field(min_length=2, max_length=32)
+    limit: int = Field(default=100, ge=1, le=500)
 
 
 class AgentChatRequest(BaseModel):

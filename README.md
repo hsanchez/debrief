@@ -1,6 +1,6 @@
 # autopsy
 
-`autopsy` is an interactive tool to help you find failure patterns in LLM agent traces. You read failed traces and write notes on individual turns in the UI. `autopsy` turns your notes into [Quail](https://github.com/fsdatalab/quail) queries over traces stored in [LanceDB](https://lancedb.com). Quail labels every remaining trace with open codes (i.e., short labels for single failures). `autopsy` groups open codes into axial codes (named failure categories). You can also chat with your Claude Code agent in `autopsy` to create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts.
+`autopsy` helps you find failure patterns in LLM agent traces. Read failed traces and write notes on individual turns. Autopsy uses those notes to label similar traces with open codes and group them into broader failure categories called axial codes. Use a hosted or local model for analysis and chat with Claude Code to create interactive Mosaic charts.
 
 ![Traces table with turn sparklines, open codes, and axial code filters](assets/traces.png)
 
@@ -11,14 +11,85 @@ You need Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Node.js 18+. Clon
 ```bash
 git clone https://github.com/ai-evals-course/autopsy.git
 cd autopsy
-./tools/install.sh
+uv sync
 cd web && npm install && npm run build && cd ..
 uv run --no-sync autopsy demo
 ```
 
 `autopsy demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
 
-`tools/install.sh` installs a prebuilt Rust wheel for Quail. Run `./tools/install.sh --compile` to build Quail from source.
+## Configure model inference
+
+Set `AUTOPSY_INFERENCE_PROVIDER` and `AUTOPSY_INFERENCE_MODEL` before launching Autopsy.
+SQLite runs Autopsy's AI-SQL with the configured model for open coding, axial coding, and semantic comparison. Existing
+datasets use the same LanceDB tables, and Autopsy reuses validated model outputs
+from `inference.sqlite3` in the storage directory. Set `AUTOPSY_INFERENCE_CACHE_PATH`
+to choose another location. This file stores cached answers and saved classifications.
+Deleting it deletes both. Newly created files are private to the process user.
+
+| Provider value | Configuration |
+| --- | --- |
+| `openai` | Set `OPENAI_API_KEY` and select a model that supports structured outputs. |
+| `anthropic` | Set `ANTHROPIC_API_KEY` and select a model that supports structured outputs. |
+| `vertex` | Run `uv sync --extra vertex`, configure Application Default Credentials, and set `AUTOPSY_INFERENCE_VERTEX_PROJECT` and `AUTOPSY_INFERENCE_VERTEX_LOCATION` (default `global`). |
+| `openai-compatible` | Set `AUTOPSY_INFERENCE_BASE_URL` to the API base, such as `http://localhost:11434/v1` for Ollama. Set `AUTOPSY_INFERENCE_API_KEY` if required. Set `AUTOPSY_INFERENCE_JSON_MODE=true` for endpoints that support JSON mode without structured outputs. |
+
+Cloud providers receive the trace text needed for the selected analysis. Point the
+OpenAI-compatible adapter at a local server to process it locally.
+
+Use the existing SQL API or `ea_run_sql` for both ordinary SQLite SQL and queries with
+`AI.IF`, `AI.CLASSIFY`, and `AI.MAP`. SQLite evaluates joins, filters, aggregates, and CTEs.
+The SQL functions call the configured model as needed and cache validated answers.
+A dry run returns SQLite's query plan without running inference.
+Ad hoc SQL has a 120-second time limit and a ceiling of 500 AI evaluations, including cached
+answers. Override these with `AUTOPSY_INFERENCE_SQL_TIMEOUT_S` and
+`AUTOPSY_INFERENCE_SQL_AI_LIMIT`. Alias duplicate column names in join results.
+
+Provider HTTP requests are same-origin in the browser. For a non-loopback bind, set
+`AUTOPSY_API_TOKEN` and send it as a Bearer token. For remote access to the web UI,
+use a reverse proxy that authenticates users and adds the token to upstream API requests.
+Setting the token also requires it on loopback HTTP requests.
+
+```sql
+WITH candidates AS (
+    SELECT trace_id, window_text
+    FROM trace_windows
+    LIMIT 50
+)
+SELECT trace_id, AI.CLASSIFY(window_text, ['tool_misuse', 'other']) AS label
+FROM candidates
+WHERE AI.IF(PROMPT('Is there a behavioral failure in this window? {0}', window_text))
+```
+
+Use SQLite's SQL dialect. The engine accepts Quail text prompts, literal label arrays,
+and label descriptions. Model-internal scoring, document and image functions, and
+Quail's GPU planner are outside this implementation. Each statement evaluates its
+model calls sequentially as SQLite requests them.
+
+For ad hoc classification, use `ea_classify_rows` or
+`POST /api/v1/datasets/<dataset>/classify`. Supply candidate `sql` that selects
+distinct `row_id` and nonempty `input_text` values, plus a `labels` object that
+maps labels to definitions. For example:
+
+```json
+{
+  "sql": "SELECT span_id AS row_id, content AS input_text FROM spans WHERE kind = 'user' AND TRIM(content) <> '' ORDER BY span_id LIMIT 50",
+  "labels": {"frustrated": "The user expresses frustration", "neutral": "No expressed frustration"},
+  "limit": 50
+}
+```
+
+Set `dry_run` to preview the candidate count. Query saved labels using the returned run ID. If a provider fails, rerun the same request to reuse any results that already passed validation.
+
+```sql
+SELECT label, COUNT(*) FROM inference_labels
+WHERE run_id = '<run_id>'
+GROUP BY label
+```
+
+The optional Quail backend supports legacy `AI.*` SQL when no model provider is
+selected. Run `./tools/install.sh` to install its prebuilt Rust wheel or
+`./tools/install.sh --compile` to build it from source.
 
 ## Workflow
 
@@ -30,7 +101,7 @@ uv run --no-sync autopsy demo
 
 ![Side-by-side compare view showing shared turns and the first divergent turn](assets/compare.png)
 
-3. **Run open coding and axial coding.** `autopsy` compiles your notes into Quail `AI.IF`, `AI.CLASSIFY`, and `AI.MAP` queries over 4-turn windows and hides grader labels (pass or fail) from the LLM. Review the generated open codes, group open codes into axial codes, and filter traces by axial code, model, or turn count.
+3. **Run open coding and axial coding.** `autopsy` uses your notes to guide model judgments over 4-turn windows and hides grader labels (pass or fail) from the LLM. Review the generated open codes, group open codes into axial codes, and filter traces by axial code, model, or turn count.
 
 ![Axial codes table and cross-filtered charts](assets/axial-codes.png)
 
@@ -47,7 +118,7 @@ uv run --no-sync autopsy import ~/.claude/projects/my-project/ --dataset my-trac
 uv run --no-sync autopsy serve
 ```
 
-## Connect a Quail GPU
+## Connect a Quail GPU for legacy AI-SQL
 
 Trace browsing, notes, SQL queries, and charts run locally on CPU. Quail AI-SQL queries (`AI.MAP`, `AI.CLASSIFY`, and `AI.IF`) require a CUDA GPU (H100, B200, RTX PRO 6000, or L40S). `autopsy` detects a local GPU automatically or connects to a remote GPU worker through `--quail-endpoint`.
 

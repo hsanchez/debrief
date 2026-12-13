@@ -1,5 +1,5 @@
 ---
-description: Run Quail open coding over traces using current analyst notes (supports --dry-run and --refresh)
+description: Run model-backed open coding over traces using current analyst notes (supports --dry-run and --refresh)
 ---
 
 Run `ea_start_open_coding` for the dataset named in `$ARGUMENTS`.

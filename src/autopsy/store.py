@@ -1552,7 +1552,9 @@ class DatasetStore:
 
         return pa.Table.from_pylist(window_rows)
 
-    def execute_datafusion_sql(self, sql: str) -> tuple[list[str], list[dict[str, Any]]]:
+    def execute_datafusion_sql(
+        self, sql: str, *, inference_labels: pa.Table | None = None
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         import pyarrow.compute as pc
 
         ctx = datafusion.SessionContext()
@@ -1581,6 +1583,8 @@ class DatasetStore:
         if re.search(r"\btrace_windows\b", sql, re.IGNORECASE):
             self._register_arrow_table(ctx, "trace_windows", self.build_trace_windows())
 
+        if inference_labels is not None:
+            self._register_arrow_table(ctx, "inference_labels", inference_labels)
         df = ctx.sql(sql)
         batches = df.collect()
         if not batches:
@@ -1588,7 +1592,9 @@ class DatasetStore:
         table = pa.Table.from_batches(batches)
         return table.column_names, table.to_pylist()
 
-    def build_quail_tables(self, sql: str | None = None) -> dict[str, pa.Table]:
+    def build_quail_tables(
+        self, sql: str | None = None, *, prune: bool = True
+    ) -> dict[str, pa.Table]:
         """Return Arrow tables + convenience views (`failed_traces`, `behavior_traces`) for Quail AI-SQL.
 
         When `sql` is supplied, only tables/views referenced in the query are materialized so large
@@ -1603,7 +1609,7 @@ class DatasetStore:
                 for name in all_names
                 if re.search(rf"\b{re.escape(name)}\b", sql, re.IGNORECASE)
             }
-            if not wanted:
+            if not wanted and prune:
                 wanted = {"traces", "failed_traces", "behavior_traces"}
         else:
             wanted = {"traces", "failed_traces", "behavior_traces"}
@@ -1615,7 +1621,7 @@ class DatasetStore:
 
         def _prune_unused_blobs(tbl: pa.Table) -> pa.Table:
             """Drop heavy unreferenced text/JSON blob columns to keep HTTPS upload fast."""
-            if not sql or re.search(r"SELECT\s+\*", sql, re.IGNORECASE):
+            if not prune or not sql or re.search(r"SELECT\s+\*", sql, re.IGNORECASE):
                 return tbl
             heavy = ("behavior_text", "outcome_text", "span_timeline_json", "metadata_json")
             drop = [
@@ -1647,7 +1653,7 @@ class DatasetStore:
                 keep = [c for c in self._BEHAVIOR_BASE_COLS if c in beh_enriched.column_names] + beh_promoted
                 tables["behavior_traces"] = _prune_unused_blobs(beh_enriched.select(keep))
             elif name == "spans":
-                tables["spans"] = self._spans_for_quail(sql)
+                tables["spans"] = self._spans_for_quail(sql if prune else None)
             elif name in TABLE_SCHEMAS:
                 tables[name] = self.read_arrow(name)
 

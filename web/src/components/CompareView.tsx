@@ -53,16 +53,16 @@ export function CompareView({
         </h2>
         <div style={{ flex: 1 }} />
         <button className="btn btn-sm btn-primary" disabled={runningDiv} onClick={handleRunSemantic}>
-          {runningDiv ? "Running Quail AI.MAP…" : "Run Quail Semantic Divergence"}
+          {runningDiv ? "Analyzing divergence…" : "Run semantic comparison"}
         </button>
       </div>
 
       <div className="callout info" style={{ marginBottom: 16 }}>
         <div className="mono" style={{ fontSize: 11, fontWeight: 600, color: "var(--teal)", marginBottom: 4 }}>
-          QUAIL SEMANTIC DIVERGENCE · SPLITS AT TURN {divTurn}
+          SEMANTIC DIVERGENCE · SPLITS AT TURN {divTurn}
         </div>
         {data.semantic_divergence ||
-          `Structural alignment shows Turns 1–${Math.max(1, divTurn - 1)} match and the two traces diverge at Turn ${divTurn}. Click "Run Quail Semantic Divergence" for a 1-sentence Quail AI.MAP summary.`}
+          `Structural alignment shows Turns 1–${Math.max(1, divTurn - 1)} match and the two traces diverge at Turn ${divTurn}. Run a semantic comparison for a one-sentence explanation.`}
       </div>
 
       <div className="compare-grid">
