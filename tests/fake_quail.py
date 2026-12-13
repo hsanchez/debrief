@@ -7,6 +7,7 @@ from typing import Any, AsyncIterator
 import pyarrow as pa
 
 from autopsy.quail_exec import QuailExecutor
+from autopsy.query_execution import normalize_batch
 
 
 class FakeQuailExecutor(QuailExecutor):
@@ -37,7 +38,6 @@ class FakeQuailExecutor(QuailExecutor):
                         "open_code": "blind_retry_loop | turn 4 | Repeated failing command without fixing stderr.",
                     }
                 )
-            yield self._normalize_batch(raw_rows, task_kind, ctx), {"backend": "quail-test-fake", "wall_s": 0.01}
         elif task_kind == "axial_apply":
             active = ctx.get("axial_codes", [])
             raw_rows = []
@@ -46,7 +46,6 @@ class FakeQuailExecutor(QuailExecutor):
                 for idx, ac in enumerate(active):
                     row_out[f"ax_{ac['slug']}"] = idx == 0
                 raw_rows.append(row_out)
-            yield self._normalize_batch(raw_rows, task_kind, ctx), {"backend": "quail-test-fake", "wall_s": 0.01}
         elif task_kind == "divergence":
             raw_rows = [
                 {
@@ -57,4 +56,6 @@ class FakeQuailExecutor(QuailExecutor):
                 }
                 for p in ctx.get("pairs", [])
             ]
-            yield self._normalize_batch(raw_rows, task_kind, ctx), {"backend": "quail-test-fake", "wall_s": 0.01}
+        else:
+            return
+        yield normalize_batch(raw_rows, task_kind, ctx), {"backend": "quail-test-fake", "wall_s": 0.01}

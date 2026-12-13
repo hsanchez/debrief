@@ -22,7 +22,8 @@ from autopsy.config import get_settings, load_saved_connection
 from autopsy.importers import import_path_into_store
 from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.quail_exec import QuailExecutor, is_ai_sql
+from autopsy.quail_exec import QuailExecutor
+from autopsy.query_execution import QueryExecutor, is_ai_sql
 from autopsy.schemas import ClassificationRequest
 from autopsy.store import StoreRegistry
 
@@ -284,7 +285,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
         ds = _registry.get_dataset(dataset)
         if _settings.inference_provider or is_ai_sql(sql):
             if _settings.inference_provider:
-                executor = _inference
+                executor: QueryExecutor = _inference
                 engine = "sqlite"
                 tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
                 model_name = _settings.inference_model

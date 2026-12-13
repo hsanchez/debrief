@@ -12,7 +12,7 @@ from typing import Any
 import pyarrow as pa
 
 from autopsy.config import Settings
-from autopsy.quail_exec import ExplainSummary, QuailExecutor
+from autopsy.query_execution import ExplainSummary, QueryExecutor
 from autopsy.store import DatasetStore, utc_now
 
 
@@ -174,7 +174,7 @@ class PromptCompiler:
 class ErrorAnalysisLoop:
     """Coordinates note-triggered open coding, cancellation, axial application, and divergence."""
 
-    def __init__(self, settings: Settings, executor: QuailExecutor, bus: EventBus) -> None:
+    def __init__(self, settings: Settings, executor: QueryExecutor, bus: EventBus) -> None:
         self.settings = settings
         self.executor = executor
         self.bus = bus

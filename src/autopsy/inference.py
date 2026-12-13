@@ -23,7 +23,7 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from autopsy.config import Settings
-from autopsy.quail_exec import ExplainSummary, QuailExecutor, QuailUnavailableError
+from autopsy.query_execution import ExplainSummary, InferenceUnavailableError, normalize_batch
 from autopsy.schemas import ClassificationRequest
 from autopsy.sqlite_engine import SQLiteQueryError, query_batches
 from autopsy.store import DatasetStore
@@ -244,11 +244,11 @@ class ModelProvider:
             ) from None
 
 
-class ProviderExecutor(QuailExecutor):
+class ProviderExecutor:
     """Run model-backed SQL in SQLite using the existing inference providers."""
 
     def __init__(self, settings: Settings) -> None:
-        super().__init__(settings)
+        self.settings = settings
         self._provider = ModelProvider(settings)
         self._query_slots = asyncio.Semaphore(settings.inference_concurrency)
         self._queries: dict[str, asyncio.Task[Any]] = {}
@@ -262,13 +262,21 @@ class ProviderExecutor(QuailExecutor):
     def backend_mode(self) -> str:
         return self.settings.inference_provider or "unconfigured"
 
+    @property
+    def is_available(self) -> bool:
+        try:
+            self.require_available()
+        except InferenceUnavailableError:
+            return False
+        return True
+
     def require_available(self) -> None:
         if not self.settings.inference_provider or not self.settings.inference_model.strip():
-            raise QuailUnavailableError(
+            raise InferenceUnavailableError(
                 "Configure AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL."
             )
         if self.backend_mode == "openai-compatible" and not self.settings.inference_base_url:
-            raise QuailUnavailableError(
+            raise InferenceUnavailableError(
                 "Configure AUTOPSY_INFERENCE_BASE_URL for the model server."
             )
 
@@ -547,7 +555,7 @@ class ProviderExecutor(QuailExecutor):
                         break
                     columns, rows = batch
                     yield (
-                        self._normalize_batch(rows, task_kind, context or {}),
+                        normalize_batch(rows, task_kind, context or {}),
                         {
                             "backend": "sqlite",
                             "provider": self.backend_mode,

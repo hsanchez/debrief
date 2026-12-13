@@ -6,10 +6,8 @@ import asyncio
 import base64
 import json
 import os
-import re
 import shutil
 import time
-from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 import httpx
@@ -17,20 +15,35 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 
 from autopsy.config import Settings
-
-AI_FUNC_PATTERN = re.compile(
-    r"\bAI\.(IF|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP|PARSE_DOCUMENT|PDF_PAGES|IMAGE|SAE_FEATURES)\b"
-    r"|\bAI_(FILTER|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP)\b",
-    re.IGNORECASE,
+from autopsy.query_execution import (
+    AI_FUNC_PATTERN,
+    ExplainSummary,
+    InferenceUnavailableError,
+    is_ai_sql,
+    normalize_axial_apply_row,
+    normalize_batch,
+    normalize_divergence_row,
+    normalize_open_code_row,
+    parse_ai_open_code_text,
 )
 
+# Keep the existing Quail imports available during the backend migration.
+__all__ = [
+    "AI_FUNC_PATTERN",
+    "ExplainSummary",
+    "QuailExecutor",
+    "QuailFlightClient",
+    "QuailUnavailableError",
+    "is_ai_sql",
+    "normalize_axial_apply_row",
+    "normalize_divergence_row",
+    "normalize_open_code_row",
+    "parse_ai_open_code_text",
+]
 
-class QuailUnavailableError(RuntimeError):
+
+class QuailUnavailableError(InferenceUnavailableError):
     """Raised when an AI-SQL query is executed without a connected Quail GPU backend."""
-
-
-def is_ai_sql(sql: str) -> bool:
-    return bool(AI_FUNC_PATTERN.search(sql))
 
 
 def _table_to_ipc_b64(tbl: pa.Table) -> str:
@@ -38,180 +51,6 @@ def _table_to_ipc_b64(tbl: pa.Table) -> str:
     with ipc.new_stream(sink, tbl.schema) as writer:
         writer.write_table(tbl)
     return base64.b64encode(sink.getvalue().to_pybytes()).decode("ascii")
-
-
-def parse_ai_open_code_text(text: str, default_turn: int = 0) -> tuple[str, int, str]:
-    """Parse Quail AI.MAP open-code output (`slug | turn N | explanation` or `slug: explanation`)."""
-    raw = (text or "").strip()
-    if not raw:
-        return ("", default_turn, "")
-
-    if "|" in raw:
-        parts = [p.strip() for p in raw.split("|", 2)]
-        slug = re.sub(r"[^a-z0-9_]+", "_", parts[0].lower()).strip("_")[:64]
-        turn = default_turn
-        explanation = ""
-        if len(parts) >= 2:
-            m = re.search(r"(\d+)", parts[1])
-            if m:
-                turn = int(m.group(1))
-            else:
-                explanation = parts[1]
-        if len(parts) == 3:
-            explanation = parts[2]
-        return (slug or "unspecified_issue", turn, explanation)
-
-    if ":" in raw:
-        left, right = raw.split(":", 1)
-        slug = re.sub(r"[^a-z0-9_]+", "_", left.lower()).strip("_")[:64]
-        m = re.search(r"\bturn\s+(\d+)\b", right, re.IGNORECASE)
-        turn = int(m.group(1)) if m else default_turn
-        return (slug or "unspecified_issue", turn, right.strip())
-
-    slug = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")[:48] or "unspecified_issue"
-    return (slug, default_turn, raw)
-
-
-def normalize_open_code_row(row: dict[str, Any], row_lookup: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Normalize a raw Quail SQL row (AI.MAP / AI.CLASSIFY) into autopsy's open-code schema."""
-    if "state" in row and "raw_code" in row:
-        return row
-
-    trace_id = str(row.get("trace_id") or "")
-    src = row_lookup.get(trace_id) or {}
-    start_turn = int(row.get("start_turn") or 0)
-    end_turn = int(row.get("end_turn") or 0)
-    default_turn = start_turn if start_turn > 0 else (max(1, int(src.get("turn_count") or 1) - 1) if src else 0)
-
-    known_code = (row.get("known_code") or "").strip()
-    open_code_text = (row.get("open_code") or "").strip()
-    evidence_quote = (row.get("evidence_quote") or "").strip()
-
-    def _clamp_window_turn(t_val: int) -> int:
-        if start_turn > 0 and end_turn >= start_turn:
-            if t_val < start_turn or t_val > end_turn:
-                return start_turn
-        return t_val
-
-    if known_code.lower() == "no_issue":
-        return {
-            "trace_id": trace_id,
-            "state": "no_issue",
-            "raw_code": "",
-            "explanation": "Classified as no behavioral issue by Quail AI.CLASSIFY.",
-            "evidence_turn": 0,
-            "evidence_quote": "",
-        }
-
-    if known_code and known_code.lower() != "other_new_issue":
-        slug = re.sub(r"[^a-z0-9_]+", "_", known_code.lower()).strip("_")
-        turn = _clamp_window_turn(default_turn)
-        if evidence_quote and src.get("behavior_text"):
-            turn = _clamp_window_turn(_locate_quote_turn(src.get("behavior_text", ""), evidence_quote, default_turn))
-        return {
-            "trace_id": trace_id,
-            "state": "coded",
-            "raw_code": slug,
-            "explanation": f"Matched existing open code `{slug}` via Quail AI.CLASSIFY.",
-            "evidence_turn": turn,
-            "evidence_quote": evidence_quote,
-        }
-
-    slug, turn, explanation = parse_ai_open_code_text(open_code_text, default_turn=default_turn)
-    if not slug or slug == "no_issue":
-        return {
-            "trace_id": trace_id,
-            "state": "no_issue",
-            "raw_code": "",
-            "explanation": explanation or "No behavioral issue detected.",
-            "evidence_turn": 0,
-            "evidence_quote": "",
-        }
-    return {
-        "trace_id": trace_id,
-        "state": "coded",
-        "raw_code": slug,
-        "explanation": explanation or open_code_text,
-        "evidence_turn": _clamp_window_turn(turn),
-        "evidence_quote": evidence_quote,
-    }
-
-
-def _locate_quote_turn(outcome_text: str, quote: str, default_turn: int) -> int:
-    if not outcome_text or not quote:
-        return default_turn
-    needle = quote.strip().lower()[:60]
-    parts = re.split(r"\[turn\s+(\d+)[^\]]*\]", outcome_text.lower())
-    for i in range(1, len(parts) - 1, 2):
-        if needle in parts[i + 1]:
-            return int(parts[i])
-    return default_turn
-
-
-def normalize_axial_apply_row(
-    row: dict[str, Any],
-    axial_codes: list[dict[str, Any]],
-    row_lookup: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    """Unpack boolean `ax_<slug>` columns from Quail fused multi-AI.IF into axial links."""
-    if "matches" in row:
-        return row
-
-    trace_id = str(row.get("trace_id") or "")
-    src = row_lookup.get(trace_id) or {}
-    matches: list[dict[str, Any]] = []
-    for ac in axial_codes:
-        col = f"ax_{ac['slug']}"
-        val = row.get(col)
-        if val is None:
-            for k, v in row.items():
-                if k.lower() == col.lower():
-                    val = v
-                    break
-        if bool(val):
-            matches.append(
-                {
-                    "axial_code_id": ac["axial_code_id"],
-                    "axial_slug": ac["slug"],
-                    "confidence": 1.0,
-                    "evidence_turn": src.get("evidence_turn") or 0,
-                    "evidence_quote": src.get("evidence_quote") or "",
-                }
-            )
-    return {"trace_id": trace_id, "matches": matches}
-
-
-def normalize_divergence_row(row: dict[str, Any], pair_lookup: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
-    """Normalize a Quail AI.MAP divergence row."""
-    if "structural_div_turn" in row and "semantic_div_turn" in row:
-        return row
-    left_id = str(row.get("left_trace_id") or "")
-    right_id = str(row.get("right_trace_id") or "")
-    pair = pair_lookup.get((left_id, right_id)) or {}
-    structural_turn = int(pair.get("structural_div_turn") or 1)
-    summary = str(row.get("divergence_summary") or "").strip()
-    m = re.search(r"\bturn\s+(\d+)\b", summary, re.IGNORECASE)
-    semantic_turn = int(m.group(1)) if m else structural_turn
-    return {
-        "left_trace_id": left_id,
-        "right_trace_id": right_id,
-        "task_id": str(row.get("task_id") or pair.get("left", {}).get("task_id") or ""),
-        "structural_div_turn": structural_turn,
-        "semantic_div_turn": semantic_turn,
-        "divergence_summary": summary,
-    }
-
-
-@dataclass
-class ExplainSummary:
-    plan_text: str
-    estimated_rows: int
-    estimated_tokens: int
-    estimated_wall_s: float
-    estimated_usd: float
-    model: str
-    device: str
-    backend: str
 
 
 class QuailFlightClient:
@@ -277,14 +116,6 @@ def _table_id_col(tbl: pa.Table) -> str | None:
         if col in tbl.column_names:
             return col
     return None
-
-
-def _strip_table_prefixes(row: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in row.items():
-        short = k.rsplit(".", 1)[-1] if "." in k else k
-        out[short if short not in out else k] = v
-    return out
 
 
 class QuailExecutor:
@@ -485,27 +316,6 @@ class QuailExecutor:
                 pass
         return True
 
-    def _normalize_batch(
-        self,
-        raw_rows: list[dict[str, Any]],
-        task_kind: str,
-        ctx: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        cleaned = [_strip_table_prefixes(r) for r in raw_rows]
-        if task_kind == "open_code":
-            lookup = {r["trace_id"]: r for r in ctx.get("rows", []) if "trace_id" in r}
-            return [normalize_open_code_row(r, lookup) for r in cleaned]
-        if task_kind == "axial_apply":
-            lookup = {r["trace_id"]: r for r in ctx.get("rows", []) if "trace_id" in r}
-            axial_codes = ctx.get("axial_codes", [])
-            return [normalize_axial_apply_row(r, axial_codes, lookup) for r in cleaned]
-        if task_kind == "divergence":
-            pair_lookup = {
-                (p["left"]["trace_id"], p["right"]["trace_id"]): p for p in ctx.get("pairs", [])
-            }
-            return [normalize_divergence_row(r, pair_lookup) for r in cleaned]
-        return cleaned
-
     async def execute_stream(
         self,
         *,
@@ -546,7 +356,7 @@ class QuailExecutor:
                     raw_rows = batch.to_pylist()
                     if not raw_rows:
                         continue
-                    normalized = self._normalize_batch(raw_rows, task_kind, ctx)
+                    normalized = normalize_batch(raw_rows, task_kind, ctx)
                     yield normalized, {
                         "wall_s": round(time.monotonic() - t0, 3),
                         "backend": "quail-flight",
@@ -610,7 +420,7 @@ class QuailExecutor:
                         if frame.get("type") == "error":
                             raise RuntimeError(frame.get("error") or "Quail Modal worker error")
                         raw_rows = frame.get("rows") or []
-                        normalized = self._normalize_batch(raw_rows, task_kind, ctx) if raw_rows else []
+                        normalized = normalize_batch(raw_rows, task_kind, ctx) if raw_rows else []
                         metrics = {
                             "wall_s": round(time.monotonic() - t0, 3),
                             "backend": "quail-modal-http",
@@ -646,7 +456,7 @@ class QuailExecutor:
                 raw_rows = batch.to_pylist()
                 if not raw_rows:
                     continue
-                normalized = self._normalize_batch(raw_rows, task_kind, ctx)
+                normalized = normalize_batch(raw_rows, task_kind, ctx)
                 yield normalized, {
                     "wall_s": round(time.monotonic() - t0, 3),
                     "backend": "quail-local",

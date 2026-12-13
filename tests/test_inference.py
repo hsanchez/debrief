@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -23,6 +25,21 @@ from autopsy.inference import (
 from autopsy.loop import ErrorAnalysisLoop, EventBus
 from autopsy.server import create_app
 from autopsy.store import DatasetStore, StoreRegistry
+
+
+def test_provider_and_workflows_import_without_legacy_executor() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys\n"
+            "sys.modules['autopsy.quail_exec'] = None\n"
+            "from autopsy.inference import ProviderExecutor\n"
+            "from autopsy.loop import ErrorAnalysisLoop\n",
+        ],
+        check=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -171,6 +188,29 @@ async def test_provider_cancel_does_not_turn_unfinished_windows_into_clean_trace
     assert cancelled_run is not None
     assert cancelled_run["status"] == "cancelled"
     assert not any(r["run_id"] == run["run_id"] for r in store.read_rows("codes"))
+
+
+@pytest.mark.parametrize(
+    ("model", "base_url", "missing_setting"),
+    [
+        (" ", "https://example.test/v1", "AUTOPSY_INFERENCE_MODEL"),
+        ("test", None, "AUTOPSY_INFERENCE_BASE_URL"),
+    ],
+)
+def test_incomplete_provider_configuration_returns_service_unavailable(
+    tmp_path: Path, model: str, base_url: str | None, missing_setting: str
+) -> None:
+    settings = Settings(
+        storage_uri=str(tmp_path),
+        inference_provider="openai-compatible",
+        inference_model=model,
+        inference_base_url=base_url,
+    )
+    assert not ProviderExecutor(settings).is_available
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/d/demo/sql.json", params={"sql": "SELECT AI.IF('test') AS decision"})
+    assert response.status_code == 503
+    assert missing_setting in response.json()["detail"]
 
 
 def test_ad_hoc_classification_http_round_trip(tmp_path: Path, monkeypatch) -> None:

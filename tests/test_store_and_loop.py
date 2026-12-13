@@ -135,6 +135,7 @@ def test_real_quail_ai_sql_result_normalization() -> None:
     )
     assert parsed_cls["state"] == "coded"
     assert parsed_cls["raw_code"] == "blind_retry_loop"
+    assert parsed_cls["explanation"] == "Matched existing open code `blind_retry_loop` via AI.CLASSIFY."
 
     # 3. AI.CLASSIFY no_issue
     parsed_clean = normalize_open_code_row(
@@ -142,6 +143,7 @@ def test_real_quail_ai_sql_result_normalization() -> None:
         row_lookup,
     )
     assert parsed_clean["state"] == "no_issue"
+    assert parsed_clean["explanation"] == "Classified as no behavioral issue by AI.CLASSIFY."
 
     # 4. Fused multi-AI.IF axial-apply boolean columns
     axial_codes = [

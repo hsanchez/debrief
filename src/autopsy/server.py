@@ -41,7 +41,8 @@ from autopsy.importers import import_text_into_store, import_zip_bytes_into_stor
 from autopsy.inference import InferenceError, ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
-from autopsy.quail_exec import QuailExecutor, QuailUnavailableError, is_ai_sql
+from autopsy.quail_exec import QuailExecutor
+from autopsy.query_execution import InferenceUnavailableError, QueryExecutor, is_ai_sql
 from autopsy.schemas import (
     AgentChatRequest,
     ClassificationRequest,
@@ -168,8 +169,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         return JSONResponse(status_code=401, content={"detail": "Valid Autopsy API token required."})
             return await call_next(request)
 
-    @app.exception_handler(QuailUnavailableError)
-    async def quail_unavailable_handler(_request: Request, exc: QuailUnavailableError) -> JSONResponse:
+    @app.exception_handler(InferenceUnavailableError)
+    async def inference_unavailable_handler(_request: Request, exc: InferenceUnavailableError) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     @app.exception_handler(InferenceError)
@@ -308,7 +309,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def sql_get_view(dataset: str, sql: str, fmt: str = "json", dry_run: bool = False) -> Response:
         ds = registry.get_dataset(dataset)
         if cfg.inference_provider or is_ai_sql(sql):
-            sql_executor = inference if cfg.inference_provider else executor
+            sql_executor: QueryExecutor = inference if cfg.inference_provider else executor
             engine = "sqlite" if cfg.inference_provider else "quail"
             tables = (
                 await asyncio.to_thread(inference.query_tables, ds, sql)
