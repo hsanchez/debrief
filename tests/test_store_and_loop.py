@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
-from fake_quail import FakeQuailExecutor
 
 from autopsy.agent import propose_axial_codes_with_agent
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
-from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.quail_exec import (
-    QuailExecutor,
-    QuailUnavailableError,
+from autopsy.inference import ProviderExecutor
+from autopsy.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
+from autopsy.query_execution import (
+    InferenceUnavailableError,
     normalize_axial_apply_row,
     normalize_divergence_row,
     normalize_open_code_row,
@@ -53,13 +53,13 @@ async def test_store_crud_and_datafusion_sql(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None, rerun_debounce_s=0.05)
+async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path, mocked_provider_settings: Settings) -> None:
+    cfg = mocked_provider_settings
     store = DatasetStore("loop-test", str(tmp_path / "loop-test"))
     await seed_demo_dataset(store)
 
     bus = EventBus()
-    loop = ErrorAnalysisLoop(cfg, FakeQuailExecutor(cfg), bus)
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), bus)
 
     # Start uncoded_first run: should code all 12 uncoded traces
     run = await loop.start_open_coding_run(store, mode="uncoded_first", await_completion=True)
@@ -67,7 +67,7 @@ async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path) -> None:
     assert run["completed_rows"] == 12
     assert store.query_traces(open_code_state="uncoded")["total_count"] == 0
 
-    # Agent proposes axial codes -> merge two -> Quail applies across open codes + span windows
+    # Agent proposes axial codes -> merge two -> apply the criteria to trace evidence
     proposed = await propose_axial_codes_with_agent(store)
     assert len(proposed) >= 3
 
@@ -75,14 +75,14 @@ async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path) -> None:
     merged = await store.merge_axial_codes(active_ids[:2], target_name="Merged Failures")
     assert merged["name"] == "Merged Failures"
 
-    applied = await loop.apply_axial_codes_with_quail(store)
+    applied = await loop.apply_axial_codes(store)
     assert applied["run"]["status"] == "succeeded"
     assert applied["links_written"] >= 1
 
 
 @pytest.mark.asyncio
-async def test_structural_and_semantic_divergence(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None)
+async def test_structural_and_semantic_divergence(tmp_path: Path, mocked_provider_settings: Settings) -> None:
+    cfg = mocked_provider_settings
     store = DatasetStore("cmp-test", str(tmp_path / "cmp-test"))
     seed = await seed_demo_dataset(store)
     left_id = seed["trace_ids"]["django__14915_qwen"]
@@ -94,25 +94,22 @@ async def test_structural_and_semantic_divergence(tmp_path: Path) -> None:
     # Turns 1..4 match identically, Turn 5 diverges
     assert compute_structural_divergence(left, right) == 5
 
-    loop = ErrorAnalysisLoop(cfg, FakeQuailExecutor(cfg), EventBus())
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
     res = await loop.run_semantic_divergence(store, left_id=left_id, right_id=right_id)
     assert len(res["comparisons"]) == 1
     assert "Turn 5" in res["comparisons"][0]["divergence_summary"]
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_quail_raises_unavailable_instead_of_simulating(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None, quail_endpoint=None)
-    store = DatasetStore("no-gpu", str(tmp_path / "no-gpu"))
-    await seed_demo_dataset(store)
-    exec_real = QuailExecutor(cfg)
-    if exec_real.backend_mode == "unconfigured":
-        loop = ErrorAnalysisLoop(cfg, exec_real, EventBus())
-        with pytest.raises(QuailUnavailableError):
-            await loop.start_open_coding_run(store, mode="uncoded_first", await_completion=True)
+async def test_unconfigured_provider_raises_unavailable_instead_of_simulating(tmp_path: Path) -> None:
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None)
+    store = DatasetStore("no-provider", str(tmp_path / "no-provider"))
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    with pytest.raises(InferenceUnavailableError, match="AUTOPSY_INFERENCE_PROVIDER"):
+        await loop.start_open_coding_run(store, mode="uncoded_first", await_completion=True)
 
 
-def test_real_quail_ai_sql_result_normalization() -> None:
+def test_sqlite_ai_sql_result_normalization() -> None:
     # 1. AI.MAP open-code output (`slug | turn N | root cause`)
     row_lookup = {"tr_1": {"trace_id": "tr_1", "turn_count": 12}}
     parsed_map = normalize_open_code_row(
@@ -145,19 +142,28 @@ def test_real_quail_ai_sql_result_normalization() -> None:
     assert parsed_clean["state"] == "no_issue"
     assert parsed_clean["explanation"] == "Classified as no behavioral issue by AI.CLASSIFY."
 
-    # 4. Fused multi-AI.IF axial-apply boolean columns
+    # 4. Axial quote, negative, and unavailable decisions
     axial_codes = [
         {"axial_code_id": "ax_1", "slug": "masked_test_failure"},
         {"axial_code_id": "ax_2", "slug": "blind_retry_loop"},
+        {"axial_code_id": "ax_3", "slug": "legacy_boolean"},
+        {"axial_code_id": "ax_4", "slug": "negative_match"},
     ]
     ax_row = normalize_axial_apply_row(
-        {"trace_id": "tr_1", "ax_masked_test_failure": False, "ax_blind_retry_loop": True},
+        {
+            "trace_id": "tr_1",
+            "ax_masked_test_failure": None,
+            "ax_blind_retry_loop": "exit 1",
+            "ax_legacy_boolean": True,
+            "ax_negative_match": "",
+        },
         axial_codes,
-        {"tr_1": {"evidence_turn": 7, "evidence_quote": "exit 1"}},
+        {"tr_1": {"span_window": "[TURN 7 · ASSISTANT]\nexit 1"}},
     )
     assert len(ax_row["matches"]) == 1
     assert ax_row["matches"][0]["axial_slug"] == "blind_retry_loop"
     assert ax_row["matches"][0]["evidence_turn"] == 7
+    assert ax_row["unavailable"] == ["ax_1", "ax_3"]
 
     # 5. AI.MAP divergence over trace_pairs
     div = normalize_divergence_row(
@@ -173,66 +179,32 @@ def test_real_quail_ai_sql_result_normalization() -> None:
     assert div["structural_div_turn"] == 4
 
 
-def test_compiled_queries_plan_in_real_quail_rust_planner() -> None:
-    """Verify all compiled AI-SQL queries pass real Quail Rust/DataFusion planning on qwen4-35b-a3b-fp8."""
-    import pyarrow as pa
-    quail = pytest.importorskip("quail")
-    from autopsy.loop import PromptCompiler
-
+def test_compiled_queries_plan_in_sqlite_without_a_provider(tmp_path: Path) -> None:
     compiler = PromptCompiler()
-    cfg = quail.EngineConfig(model="qwen4-35b-a3b-fp8", device="h100-sxm")
-    with quail.Session(config=cfg) as session:
-        session.register(
-            "trace_windows",
-            pa.table(
-                {
-                    "window_id": ["tr_1::w0"],
-                    "trace_id": ["tr_1"],
-                    "start_turn": [1],
-                    "end_turn": [6],
-                    "window_text": ["[WINDOW 1/1 · Turns 1–6]\n[TURN 1] test failed"],
-                }
-            ),
-            id_col="window_id",
-        )
-        session.register(
-            "coding_windows",
-            pa.table({"trace_id": ["tr_1"], "span_window": ["[OPEN CODE] edits_test_skip"]}),
-            id_col="trace_id",
-        )
-        session.register(
-            "trace_pairs",
-            pa.table({
-                "task_id": ["t1"],
-                "left_trace_id": ["tr_f"],
-                "right_trace_id": ["tr_p"],
-                "pair_text": ["[FAIL] skipped\n[PASS] fixed"],
-            }),
-            id_col="task_id",
-        )
-
-        # 1. Cold-start AI.MAP
-        p1 = str(session.sql(compiler.compile_open_coding([], [])["compiled_sql"]).explain())
-        assert "ai_map" in p1
-
-        # 2. Fused AI.CLASSIFY + conditional AI.MAP with shared KV pipeline
-        p2 = str(
-            session.sql(
-                compiler.compile_open_coding([], ["edits_test_skip", "blind_retry_loop"])["compiled_sql"]
-            ).explain()
-        )
-        assert "ai-classify:0 -> ai-map:0" in p2
-
-        # 3. Fused multi-AI.IF axial apply with KV rewind
-        ax_sql = compiler.compile_axial_apply([
-            {"slug": "masked_test_failure", "name": "Masked Test Failure", "definition": "Skips tests", "status": "active"},
-            {"slug": "blind_retry_loop", "name": "Blind Retry Loop", "definition": "Repeats errors", "status": "active"},
-        ])
-        p3 = str(session.sql(ax_sql).explain())
-        assert "KV rewind=on" in p3
-
-        # 4. Pairwise semantic divergence AI.MAP
-        p4 = str(session.sql(compiler.compile_semantic_divergence()).explain())
-        assert "ai_map" in p4
-
-
+    executor = ProviderExecutor(Settings(storage_uri=str(tmp_path), inference_provider=None))
+    windows = {
+        "trace_windows": pa.table({
+            "window_id": ["tr_1::w0"], "trace_id": ["tr_1"], "start_turn": [1], "end_turn": [6],
+            "window_text": ["[TURN 1 · ASSISTANT] test failed"],
+        }),
+    }
+    axial = [{"slug": "masked_test_failure", "name": "Test Failure", "status": "active"}]
+    pairs = {
+        "trace_pairs": pa.table({
+            "task_id": ["t1"], "left_trace_id": ["tr_f"], "right_trace_id": ["tr_p"],
+            "pair_text": ["[FAIL] skipped\n[PASS] fixed"],
+        }),
+    }
+    queries = [
+        (compiler.compile_open_coding([], [])["compiled_sql"], windows),
+        (compiler.compile_open_coding([], ["edits_test_skip", "blind_retry_loop"])["compiled_sql"], windows),
+        (
+            compiler.compile_axial_apply(axial),
+            {"coding_windows": pa.table({"trace_id": ["tr_1"], "span_window": ["[TURN 1] skips tests"]})},
+        ),
+        (compiler.compile_semantic_divergence(), pairs),
+    ]
+    for sql, tables in queries:
+        plan = executor.explain(sql, tables)
+        assert plan.backend == "sqlite"
+        assert "SCAN" in plan.plan_text

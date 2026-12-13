@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -18,24 +17,21 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
 
 from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
-from autopsy.config import get_settings, load_saved_connection
+from autopsy.config import get_settings
 from autopsy.importers import import_path_into_store
 from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.quail_exec import QuailExecutor
-from autopsy.query_execution import QueryExecutor, is_ai_sql
 from autopsy.schemas import ClassificationRequest
+from autopsy.sqlite_engine import is_ai_sql
 from autopsy.store import StoreRegistry
 
 mcp = _MCPServer("autopsy")
 
 _settings = get_settings()
-load_saved_connection(_settings)
 _registry = StoreRegistry(_settings.storage_uri)
 _bus = EventBus()
-_executor = QuailExecutor(_settings)
 _inference = ProviderExecutor(_settings)
-_loop = ErrorAnalysisLoop(_settings, _inference if _settings.inference_provider else _executor, _bus)
+_loop = ErrorAnalysisLoop(_settings, _inference, _bus)
 
 
 def _remote_base() -> str | None:
@@ -115,7 +111,7 @@ async def ea_add_note(
     turn_number: int = 0,
     suggested_code: str = "",
 ) -> str:
-    """Attach an analyst note to a trace (or specific turn) to guide Quail background open coding."""
+    """Attach an analyst note to a trace (or specific turn) to guide background open coding."""
     ds = _registry.get_dataset(dataset)
     ann = await ds.add_annotation(
         {
@@ -184,9 +180,9 @@ async def ea_merge_axial_codes(
 
 @mcp.tool()
 async def ea_apply_axial_codes(dataset: str) -> str:
-    """Use the configured model to apply all active Axial Codes across every trace's open code + evidence span/message window."""
+    """Use the configured model to apply active axial codes to each trace's recorded behavior."""
     ds = _registry.get_dataset(dataset)
-    res = await _loop.apply_axial_codes_with_quail(ds)
+    res = await _loop.apply_axial_codes(ds)
     return json.dumps(res, indent=2, default=str)
 
 
@@ -225,57 +221,6 @@ async def _emit_sql_progress(dataset: str, payload: dict[str, Any]) -> None:
         pass
 
 
-def _estimate_ai_sql_rows(ds: Any, sql: str, fallback: int) -> int:
-    """Estimate filtered row count for an AI-SQL query using local DataFusion (0 GPU).
-
-    When `WHERE` mixes deterministic predicates with `AI.*`, strips the `AI.*` clause(s)
-    so the denominator reflects the real pre-filtered input count (never raw `spans` count).
-    Returns `0` (rendered as `?`) if no accurate estimate can be computed.
-    """
-    import re
-
-    clean = sql.strip().rstrip(";")
-    limit_m = re.search(r"\bLIMIT\s+(\d+)\b", clean, re.IGNORECASE)
-    limit_cap = int(limit_m.group(1)) if limit_m else None
-
-    # Handle simple CTEs or direct FROM clauses without AI.* in FROM
-    from_m = re.search(
-        r"\bFROM\b(.+?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
-        clean,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if from_m and not re.search(r"\bWITH\b", clean[: from_m.start()], re.IGNORECASE):
-        from_clause = from_m.group(1)
-        if re.search(r"\bAI\.", from_clause, re.IGNORECASE):
-            # Keep only the deterministic prefix of WHERE before the first AI.* predicate
-            where_m = re.search(r"\bWHERE\b", from_clause, re.IGNORECASE)
-            if where_m:
-                before_where = from_clause[: where_m.start()]
-                where_body = from_clause[where_m.end() :]
-                # Split top-level AND clauses and keep those without AI.*
-                parts = re.split(r"\bAND\b", where_body, flags=re.IGNORECASE)
-                det_parts = [p.strip() for p in parts if p.strip() and not re.search(r"\bAI\.", p, re.IGNORECASE)]
-                if det_parts:
-                    from_clause = f"{before_where} WHERE " + " AND ".join(det_parts)
-                else:
-                    from_clause = before_where
-        if not re.search(r"\bAI\.", from_clause, re.IGNORECASE):
-            try:
-                _, cnt_rows = ds.execute_datafusion_sql(f"SELECT COUNT(*) AS n FROM {from_clause}")
-                if cnt_rows:
-                    n = int(next(iter(cnt_rows[0].values())))
-                    if n > 0:
-                        return min(n, limit_cap) if limit_cap is not None else n
-            except Exception:
-                pass
-    if limit_cap is not None and limit_cap > 0:
-        return min(fallback, limit_cap) if fallback > 0 else limit_cap
-    # Never display an absurd unfiltered fallback (like 35k spans) when a WHERE/CTE exists
-    if re.search(r"\b(WHERE|WITH)\b", clean, re.IGNORECASE):
-        return 0
-    return fallback
-
-
 @mcp.tool()
 async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
     """Execute SQL or AI-SQL over a dataset. Use dry_run=True to see the query plan."""
@@ -284,24 +229,11 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
     try:
         ds = _registry.get_dataset(dataset)
         if _settings.inference_provider or is_ai_sql(sql):
-            if _settings.inference_provider:
-                executor: QueryExecutor = _inference
-                engine = "sqlite"
-                tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
-                model_name = _settings.inference_model
-                total_rows = 0
-            else:
-                executor = _executor
-                engine = "quail"
-                load_saved_connection(_settings, force=not bool(_settings.quail_endpoint))
-                tbls = ds.build_quail_tables(sql)
-                model_name = _settings.quail_model
-                fallback_rows = max((t.num_rows for t in tbls.values()), default=0)
-                aggregates = bool(re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE))
-                total_rows = 0 if aggregates else _estimate_ai_sql_rows(ds, sql, fallback_rows)
+            tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
+            model_name = _settings.inference_model
             if dry_run:
-                explain = executor.explain(sql, tbls)
-                return json.dumps({"engine": engine, "explain": explain.__dict__}, indent=2)
+                explain = _inference.explain(sql, tbls)
+                return json.dumps({"engine": "sqlite", "explain": explain.__dict__}, indent=2)
 
             qid = f"{dataset}:mcp_sql:{uuid4().hex}"
             t0 = time.monotonic()
@@ -316,7 +248,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                             "status": "streaming" if rows else "running",
                             "sql": sql.strip(),
                             "rows_done": len(rows),
-                            "total_rows": max(total_rows, len(rows)) if total_rows > 0 else 0,
+                            "total_rows": 0,
                             "elapsed_s": round(time.monotonic() - t0, 1),
                             "model": model_name,
                             "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
@@ -327,7 +259,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
             heartbeat = asyncio.create_task(_heartbeat())
             last_emit = 0.0
             try:
-                async for batch, _ in executor.execute_stream(
+                async for batch, _ in _inference.execute_stream(
                     query_id=qid, sql=sql, tables=tbls, batch_rows=64, task_kind="sql"
                 ):
                     rows.extend(batch)
@@ -341,7 +273,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                                 "status": "streaming",
                                 "sql": sql.strip(),
                                 "rows_done": len(rows),
-                                "total_rows": max(total_rows, len(rows)) if total_rows > 0 else 0,
+                                "total_rows": 0,
                                 "elapsed_s": round(now_m - t0, 1),
                                 "model": model_name,
                                 "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
@@ -355,7 +287,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                         "status": "error",
                         "sql": sql.strip(),
                         "rows_done": len(rows),
-                        "total_rows": max(total_rows, len(rows)),
+                        "total_rows": 0,
                         "elapsed_s": round(time.monotonic() - t0, 1),
                         "model": model_name,
                         "error": str(run_exc),
@@ -425,7 +357,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
 
             return json.dumps(
                 {
-                    "engine": engine,
+                    "engine": "sqlite",
                     "total_rows": len(rows),
                     "elapsed_s": round(time.monotonic() - t0, 1),
                     "summary": summary,
@@ -493,22 +425,6 @@ def ea_show_in_ui(
         return json.dumps({"pushed": False, "note": f"No live UI server reachable at {base}: {exc}", "focus": payload})
 
 
-_TRACE_ANALYSIS_COLS = {
-    "trace_id",
-    "task_id",
-    "model",
-    "outcome",
-    "duration_s",
-    "turn_count",
-    "tool_error_count",
-    "open_code_state",
-    "review_status",
-    "open_code",
-    "axial_code",
-    "axial_slug",
-}
-
-
 @mcp.tool()
 async def ea_create_chart(
     dataset: str,
@@ -528,76 +444,48 @@ async def ea_create_chart(
     1. `trace_analysis` columns (`trace_id`, `task_id`, `model`, `outcome`, `duration_s`,
        `turn_count`, `tool_error_count`, `open_code_state`, `review_status`, `open_code`,
        `axial_code`, `axial_slug`) with `x="count"` or `y="count"`.
-    2. Custom DataFusion `sql` whose SELECT columns match `x`, `y`, and optional `color`.
-    3. Inline `rows` (list of dicts) — ideal for charting aggregated results from a Quail AI-SQL
+    2. Custom `sql` whose SELECT columns match `x`, `y`, and optional `color`.
+       SQL uses SQLite with a configured model or an AI function, and DataFusion otherwise.
+    3. Inline `rows` (list of dicts) — ideal for charting aggregated results from a SQLite AI-SQL
        query (e.g. `[{"main_issue": "tool_blocker", "outcome": "fail", "count": 14}, ...]`).
 
     When pin=False, the chart appears as a live draggable card ready to drop onto the Dashboard.
     """
     ds = _registry.get_dataset(dataset)
-    extra_labels = _inference.labels_for_sql(dataset, sql) if rows is None and not _settings.inference_provider else None
-    uses_trace_analysis = (
-        rows is None
-        and extra_labels is None
-        and not (_settings.inference_provider and sql.strip())
-        and (x == "count" or x in _TRACE_ANALYSIS_COLS)
-        and (y == "count" or y in _TRACE_ANALYSIS_COLS)
-        and (not color or color in _TRACE_ANALYSIS_COLS)
-    )
+    supplied_rows = rows is not None
+    if rows is None and sql.strip():
+        try:
+            if _settings.inference_provider or is_ai_sql(sql):
+                rows = []
+                async for batch, _ in _inference.execute_stream(
+                    query_id=f"{dataset}:chart:{uuid4().hex}",
+                    sql=sql,
+                    tables=await asyncio.to_thread(_inference.query_tables, ds, sql),
+                    task_kind="sql",
+                ):
+                    rows.extend(batch)
+            else:
+                _, rows = ds.execute_datafusion_sql(
+                    sql, inference_labels=_inference.labels_for_sql(dataset, sql)
+                )
+        except Exception as exc:
+            return json.dumps({"error": str(exc)})
 
     has_color_field = False
     if rows is not None:
         inline_rows = json.loads(json.dumps(rows[:500], default=str))
         if color and inline_rows and color in inline_rows[0]:
-            inline_rows.sort(key=lambda r: str(r.get(color, "")))
+            inline_rows.sort(key=lambda row: str(row.get(color, "")))
             has_color_field = True
         mark: dict[str, Any] = {
             "mark": chart_type,
             "data": inline_rows,
             "x": x,
             "y": y,
+            "fill": color if color and (has_color_field or color.startswith("#")) else "#c41230",
         }
-        if has_color_field and color:
-            mark["fill"] = color
-        elif color and color.startswith("#"):
-            mark["fill"] = color
-        else:
-            mark["fill"] = "#c41230"
-        if chart_type == "barX" and inline_rows:
+        if supplied_rows and chart_type == "barX" and inline_rows:
             mark["sort"] = {"y": "-x"}
-    elif not uses_trace_analysis and sql.strip():
-        try:
-            if _settings.inference_provider:
-                raw_rows = []
-                async for batch, _ in _inference.execute_stream(
-                    query_id=f"{dataset}:chart:{uuid4().hex}", sql=sql,
-                    tables=await asyncio.to_thread(_inference.query_tables, ds, sql), task_kind="sql",
-                ):
-                    raw_rows.extend(batch)
-            else:
-                _, raw_rows = ds.execute_datafusion_sql(
-                    sql, inference_labels=extra_labels
-                )
-            inline_rows = json.loads(json.dumps(raw_rows[:500], default=str))
-        except Exception as exc:
-            if _settings.inference_provider:
-                return json.dumps({"error": str(exc)})
-            inline_rows = []
-        if color and inline_rows and color in inline_rows[0]:
-            inline_rows.sort(key=lambda r: str(r.get(color, "")))
-            has_color_field = True
-        mark = {
-            "mark": chart_type,
-            "data": inline_rows,
-            "x": x,
-            "y": y,
-        }
-        if has_color_field and color:
-            mark["fill"] = color
-        elif color and color.startswith("#"):
-            mark["fill"] = color
-        else:
-            mark["fill"] = "#c41230"
     else:
         mark = {
             "mark": chart_type,

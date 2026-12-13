@@ -26,25 +26,21 @@ def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(8420, help="Bind port"),
     storage: Optional[str] = typer.Option(None, help="LanceDB storage root (local path or s3://...)"),
-    quail_endpoint: Optional[str] = typer.Option(None, help="Remote/Modal quail-server gRPC endpoint"),
-    model: str = typer.Option("qwen4-35b-a3b-fp8", help="Quail model name"),
-    device: str = typer.Option("h100-sxm", help="Quail GPU device"),
+    model: Optional[str] = typer.Option(None, help="Override AUTOPSY_INFERENCE_MODEL"),
 ) -> None:
     """Start the autopsy web UI and Datasette-style API server."""
     cfg = get_settings()
     if storage:
         cfg.storage_uri = storage
-    if quail_endpoint:
-        cfg.quail_endpoint = quail_endpoint
-    cfg.quail_model = model
-    cfg.quail_device = device
+    if model:
+        cfg.inference_model = model
 
     console.print(f"[bold red]autopsy[/bold red] serving on http://{host}:{port}")
     console.print(f"  LanceDB storage : {cfg.storage_uri}")
-    console.print(
-        f"  Quail execution : {cfg.quail_endpoint or 'local GPU auto-detect (set --quail-endpoint on CPU hosts)'} "
-        f"({cfg.quail_model})"
-    )
+    if cfg.inference_provider:
+        console.print(f"  Model inference  {cfg.inference_provider} / {cfg.inference_model or 'model unset'}")
+    else:
+        console.print("  Model inference  configure AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL")
 
     cfg.host, cfg.port = host, port
     fastapi_app = create_app(cfg)
@@ -85,22 +81,13 @@ def demo(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(8420, help="Bind port"),
     storage: Optional[str] = typer.Option(None, help="LanceDB storage root"),
-    quail_endpoint: Optional[str] = typer.Option(
-        None,
-        help="Real Quail GPU endpoint: grpc://127.0.0.1:50051 (quail-server) or https://...modal.run (Modal H100)",
-    ),
-    model: str = typer.Option("qwen4-35b-a3b-fp8", help="Quail model name"),
-    device: str = typer.Option("h100-sxm", help="Quail GPU device"),
+    model: Optional[str] = typer.Option(None, help="Override AUTOPSY_INFERENCE_MODEL"),
     seed_only: bool = typer.Option(False, help="Import demo data and exit without starting server"),
 ) -> None:
     """Load real multi-domain customer-service agent trajectories (τ²-bench) and launch autopsy."""
     cfg = get_settings()
     if storage:
         cfg.storage_uri = storage
-    if quail_endpoint:
-        cfg.quail_endpoint = quail_endpoint
-    cfg.quail_model = model
-    cfg.quail_device = device
     reg = StoreRegistry(cfg.storage_uri)
     ds = reg.create_dataset(dataset)
     src = source.strip().lower()
@@ -190,7 +177,7 @@ def demo(
             f"{res['imported_spans']} spans (skipped {res['skipped_duplicates']} duplicates)."
         )
     if not seed_only:
-        serve(host=host, port=port, storage=cfg.storage_uri, quail_endpoint=cfg.quail_endpoint, model=cfg.quail_model, device=cfg.quail_device)
+        serve(host=host, port=port, storage=cfg.storage_uri, model=model)
 
 
 @app.command("datasets")
@@ -213,7 +200,7 @@ def list_datasets_cmd(storage: Optional[str] = typer.Option(None, help="LanceDB 
 @app.command("push")
 def push_cmd(
     path: Path = typer.Argument(..., help="Local file or folder (~/.claude/projects/..., ~/.codex/sessions/..., ~/.cursor/..., ~/.gemini/antigravity/...)"),
-    url: str = typer.Option(..., "--url", "-u", help="Target autopsy app URL (e.g. https://...modal.run)"),
+    url: str = typer.Option(..., "--url", "-u", help="Target autopsy app URL"),
     dataset: str = typer.Option(..., "--dataset", "-d", help="Target dataset slug"),
     no_scrub: bool = typer.Option(False, "--no-scrub", help="Disable secret redaction"),
 ) -> None:

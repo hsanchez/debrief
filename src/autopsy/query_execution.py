@@ -11,13 +11,6 @@ import pyarrow as pa
 
 AXIAL_TRACE_GAP = "\n[... middle of trace omitted ...]\n"
 
-AI_FUNC_PATTERN = re.compile(
-    r"\bAI\.(IF|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP|PARSE_DOCUMENT|PDF_PAGES|IMAGE|SAE_FEATURES)\b"
-    r"|\bAI_(FILTER|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP)\b",
-    re.IGNORECASE,
-)
-
-
 class InferenceUnavailableError(RuntimeError):
     """Raised when a query needs a model backend that is unavailable."""
 
@@ -56,10 +49,6 @@ class QueryExecutor(Protocol):
         task_kind: str = "open_code",
         context: dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[list[dict[str, Any]], dict[str, Any]]]: ...
-
-
-def is_ai_sql(sql: str) -> bool:
-    return bool(AI_FUNC_PATTERN.search(sql))
 
 
 def parse_ai_open_code_text(text: str, default_turn: int = 0) -> tuple[str, int, str]:
@@ -192,10 +181,8 @@ def normalize_axial_apply_row(
     row: dict[str, Any],
     axial_codes: list[dict[str, Any]],
     row_lookup: dict[str, dict[str, Any]],
-    *,
-    provider_mode: bool = False,
 ) -> dict[str, Any]:
-    """Unpack axial quotes or legacy boolean decisions into links."""
+    """Unpack axial quotes and unavailable decisions into links."""
     if "matches" in row:
         return row
 
@@ -205,20 +192,16 @@ def normalize_axial_apply_row(
     unavailable = []
     for ac in axial_codes:
         col = f"ax_{ac['slug']}"
-        val = row.get(col)
-        if val is None:
-            for k, v in row.items():
-                if k.lower() == col.lower():
-                    val = v
+        evidence_quote = row.get(col)
+        if evidence_quote is None:
+            for key, value in row.items():
+                if key.lower() == col.lower():
+                    evidence_quote = value
                     break
-        if provider_mode and val is None:
+        if not isinstance(evidence_quote, str):
             unavailable.append(ac["axial_code_id"])
-        elif val:
-            evidence_quote = val if provider_mode else src.get("evidence_quote") or ""
-            evidence_turn = (
-                _axial_quote_turn(src.get("span_window") or "", evidence_quote)
-                if provider_mode else src.get("evidence_turn") or 0
-            )
+        elif evidence_quote:
+            evidence_turn = _axial_quote_turn(src.get("span_window") or "", evidence_quote)
             matches.append(
                 {
                     "axial_code_id": ac["axial_code_id"],
@@ -228,9 +211,7 @@ def normalize_axial_apply_row(
                     "evidence_quote": evidence_quote,
                 }
             )
-    if provider_mode:
-        return {"trace_id": trace_id, "matches": matches, "unavailable": unavailable}
-    return {"trace_id": trace_id, "matches": matches}
+    return {"trace_id": trace_id, "matches": matches, "unavailable": unavailable}
 
 
 def normalize_divergence_row(
@@ -276,11 +257,7 @@ def normalize_batch(
         lookup = {row["trace_id"]: row for row in context.get("rows", []) if "trace_id" in row}
         if task_kind == "axial_apply":
             axial_codes = context.get("axial_codes", [])
-            provider_mode = context.get("provider_mode", False)
-            return [
-                normalize_axial_apply_row(row, axial_codes, lookup, provider_mode=provider_mode)
-                for row in cleaned
-            ]
+            return [normalize_axial_apply_row(row, axial_codes, lookup) for row in cleaned]
         return [
             {"trace_id": row["trace_id"], "state": "review_unavailable"}
             if is_review and row["open_code"] is None

@@ -6,15 +6,10 @@ import asyncio
 import csv
 import io
 import json
-import os
-import re
 import secrets
-import shutil
-import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -29,20 +24,13 @@ from autopsy.agent import (
     build_charts_payload,
     propose_axial_codes_with_agent,
 )
-from autopsy.config import (
-    Settings,
-    clear_connection,
-    get_settings,
-    load_saved_connection,
-    save_connection,
-)
+from autopsy.config import Settings, get_settings
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers import import_text_into_store, import_zip_bytes_into_store
 from autopsy.inference import InferenceError, ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
-from autopsy.quail_exec import QuailExecutor
-from autopsy.query_execution import InferenceUnavailableError, QueryExecutor, is_ai_sql
+from autopsy.query_execution import InferenceUnavailableError
 from autopsy.schemas import (
     AgentChatRequest,
     ClassificationRequest,
@@ -52,7 +40,6 @@ from autopsy.schemas import (
     ImportWildClawRequest,
     MergeAxialCodesRequest,
     PinChartRequest,
-    QuailConnectRequest,
     ReviewCodesRequest,
     SqlRequest,
     StartRunRequest,
@@ -60,7 +47,7 @@ from autopsy.schemas import (
     UpdateAnnotationRequest,
     UpdateAxialCodeRequest,
 )
-from autopsy.sqlite_engine import SQLiteQueryError
+from autopsy.sqlite_engine import SQLiteQueryError, is_ai_sql
 from autopsy.store import StoreRegistry
 
 
@@ -119,12 +106,10 @@ def _split_suffix(segment: str) -> tuple[str, str | None]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
-    load_saved_connection(cfg)
     registry = StoreRegistry(cfg.storage_uri)
     bus = EventBus()
-    executor = QuailExecutor(cfg)
     inference = ProviderExecutor(cfg)
-    loop = ErrorAnalysisLoop(cfg, inference if cfg.inference_provider else executor, bus)
+    loop = ErrorAnalysisLoop(cfg, inference, bus)
     agent = ClaudeCodeAgentRunner(cfg, loop)
     mosaic_pool = MosaicDuckDBPool()
 
@@ -132,7 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.registry = registry
     app.state.bus = bus
-    app.state.executor = executor
+    app.state.executor = inference
     app.state.loop = loop
     app.state.agent = agent
 
@@ -186,10 +171,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "ok",
             "storage_uri": cfg.storage_uri,
-            "backend": executor.backend_mode,
-            "quail_endpoint": cfg.quail_endpoint or "",
-            "quail_model": cfg.quail_model,
-            "quail_device": cfg.quail_device,
+            "backend": "sqlite" if cfg.inference_provider else "datafusion",
+            "inference_ready": inference.is_available,
             "inference_provider": cfg.inference_provider,
             "inference_model": cfg.inference_model,
         }
@@ -309,19 +292,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def sql_get_view(dataset: str, sql: str, fmt: str = "json", dry_run: bool = False) -> Response:
         ds = registry.get_dataset(dataset)
         if cfg.inference_provider or is_ai_sql(sql):
-            sql_executor: QueryExecutor = inference if cfg.inference_provider else executor
-            engine = "sqlite" if cfg.inference_provider else "quail"
-            tables = (
-                await asyncio.to_thread(inference.query_tables, ds, sql)
-                if cfg.inference_provider
-                else ds.build_quail_tables(sql)
-            )
+            tables = await asyncio.to_thread(inference.query_tables, ds, sql)
             if dry_run:
-                explain = sql_executor.explain(sql, tables)
-                return JSONResponse({"engine": engine, "explain": explain.__dict__, "rows": []})
+                explain = inference.explain(sql, tables)
+                return JSONResponse({"engine": "sqlite", "explain": explain.__dict__, "rows": []})
             rows: list[dict[str, Any]] = []
             metrics: dict[str, Any] = {}
-            async for batch, metrics in sql_executor.execute_stream(
+            async for batch, metrics in inference.execute_stream(
                 query_id=f"{dataset}:sql:{secrets.token_hex(8)}",
                 sql=sql,
                 tables=tables,
@@ -329,7 +306,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ):
                 rows.extend(batch)
             return _serialize_rows(rows, fmt, {
-                "engine": engine, "columns": metrics.get("columns", list(rows[0]) if rows else []),
+                "engine": "sqlite", "columns": metrics.get("columns", list(rows[0]) if rows else []),
                 "metrics": metrics, "rows": rows,
             })
 
@@ -499,7 +476,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ds, mode=mode, limit=body.limit, dry_run=body.dry_run
             )
         if body.run_type == "axial_apply":
-            return await loop.apply_axial_codes_with_quail(ds)
+            return await loop.apply_axial_codes(ds)
         if body.run_type == "divergence":
             return await loop.run_semantic_divergence(ds)
         raise HTTPException(status_code=400, detail=f"Unsupported run_type: {body.run_type}")
@@ -572,7 +549,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset}/axial-codes/apply")
     async def apply_axial_codes(dataset: str) -> dict[str, Any]:
         ds = registry.get_dataset(dataset)
-        return await loop.apply_axial_codes_with_quail(ds)
+        return await loop.apply_axial_codes(ds)
 
     @app.delete("/api/v1/datasets/{dataset}/axial-codes")
     async def clear_axial_codes(dataset: str) -> dict[str, Any]:
@@ -637,7 +614,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/datasets/{dataset}/ui/sql-progress")
     async def push_sql_progress(dataset: str, request: Request) -> dict[str, Any]:
-        """Broadcast live Quail AI-SQL query progress & streaming row batches over SSE."""
+        """Broadcast live SQLite AI-SQL query progress & streaming row batches over SSE."""
         payload = await request.json()
         bus.publish(dataset, "sql_progress", payload)
         return {"pushed": True}
@@ -645,264 +622,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/agent/status")
     async def agent_status() -> dict[str, Any]:
         return agent.status()
-
-    # -----------------------------------------------------------------------
-    # Quail GPU Server lifecycle (connect, probe/warm, deploy & stop Modal H100)
-    # -----------------------------------------------------------------------
-    modal_state: dict[str, Any] = {
-        "status": "idle",  # idle | deploying | warming | ready | failed | stopping
-        "logs": [],
-        "url": "",
-        "error": "",
-    }
-    repo_root = Path(__file__).resolve().parents[2]
-    modal_app_file = repo_root / "modal_worker" / "app.py"
-
-    modal_secret_name = os.environ.get("QUAIL_MODAL_SECRET", "autopsy-gpu-token")
-
-    def _modal_cmd() -> list[str] | None:
-        found = shutil.which("modal")
-        if found:
-            return [found]
-        sibling = Path(sys.executable).parent / "modal"
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            return [str(sibling)]
-        uvx = shutil.which("uvx")
-        if uvx:
-            return [uvx, "modal"]
-        return None
-
-    @app.get("/api/v1/quail/status")
-    async def quail_status() -> dict[str, Any]:
-        return {
-            "backend": executor.backend_mode,
-            "endpoint": cfg.quail_endpoint or "",
-            "model": cfg.quail_model,
-            "device": cfg.quail_device,
-            "has_token": bool(cfg.quail_server_token),
-            "modal_cli_available": _modal_cmd() is not None,
-            "modal_worker_present": modal_app_file.exists(),
-            "deploy": {
-                "status": modal_state["status"],
-                "url": modal_state["url"],
-                "error": modal_state["error"],
-                "logs": modal_state["logs"][-40:],
-            },
-        }
-
-    @app.post("/api/v1/quail/connect")
-    async def quail_connect(body: QuailConnectRequest) -> dict[str, Any]:
-        ep = body.endpoint.strip().rstrip("/")
-        if not (ep.startswith("http://") or ep.startswith("https://") or ep.startswith("grpc://") or ep.startswith("grpc+tls://")):
-            raise HTTPException(
-                status_code=400,
-                detail="Endpoint must start with https://, http://, grpc://, or grpc+tls://",
-            )
-        cfg.quail_endpoint = ep
-        if body.token is not None and body.token.strip():
-            cfg.quail_server_token = body.token.strip()
-        if body.model:
-            cfg.quail_model = body.model.strip()
-        if body.device:
-            cfg.quail_device = body.device.strip()
-        save_connection(cfg)
-
-        probe: dict[str, Any] = {"ok": True, "detail": "configured"}
-        if body.warm and (ep.startswith("http://") or ep.startswith("https://")):
-            try:
-                headers = (
-                    {"Authorization": f"Bearer {cfg.quail_server_token}"}
-                    if cfg.quail_server_token
-                    else {}
-                )
-                async with httpx.AsyncClient(timeout=90.0) as http:
-                    r = await http.get(f"{ep}/health")
-                    r.raise_for_status()
-                    health = r.json()
-                    auth_check = await http.post(
-                        f"{ep}/v1/explain",
-                        json={"sql": "SELECT 1", "tables": {}},
-                        headers=headers,
-                    )
-                    if auth_check.status_code == 401:
-                        probe = {
-                            "ok": False,
-                            "error": "401 Unauthorized — bearer token missing or does not match Modal secret.",
-                        }
-                    else:
-                        probe = {"ok": True, "health": health}
-            except Exception as exc:
-                probe = {"ok": False, "error": str(exc)}
-
-        return {
-            "backend": executor.backend_mode,
-            "endpoint": cfg.quail_endpoint,
-            "model": cfg.quail_model,
-            "device": cfg.quail_device,
-            "probe": probe,
-        }
-
-    @app.post("/api/v1/quail/disconnect")
-    async def quail_disconnect() -> dict[str, Any]:
-        cfg.quail_endpoint = None
-        clear_connection(cfg)
-        return {
-            "backend": executor.backend_mode,
-            "endpoint": "",
-            "model": cfg.quail_model,
-            "device": cfg.quail_device,
-        }
-
-    @app.post("/api/v1/quail/deploy-modal")
-    async def quail_deploy_modal(request: Request) -> dict[str, Any]:
-        modal_cmd = _modal_cmd()
-        if not modal_cmd:
-            raise HTTPException(
-                status_code=400,
-                detail="Modal CLI not found on PATH. Install it with `uv pip install modal && modal setup`.",
-            )
-        if not modal_app_file.exists():
-            raise HTTPException(status_code=404, detail=f"Modal worker file not found: {modal_app_file}")
-        if modal_state["status"] in ("deploying", "warming"):
-            return {"status": modal_state["status"], "logs": modal_state["logs"][-40:]}
-
-        body: dict[str, Any] = {}
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        if body.get("token"):
-            cfg.quail_server_token = str(body["token"]).strip()
-        elif not cfg.quail_server_token:
-            cfg.quail_server_token = secrets.token_urlsafe(24)
-        if body.get("model"):
-            cfg.quail_model = str(body["model"]).strip()
-
-        token = cfg.quail_server_token
-        modal_state["status"] = "deploying"
-        modal_state["logs"] = [f"Configuring Modal secret `{modal_secret_name}`…"]
-        modal_state["url"] = ""
-        modal_state["error"] = ""
-
-        async def _run_deploy() -> None:
-            try:
-                secret_args = [
-                    *modal_cmd,
-                    "secret",
-                    "create",
-                    "--force",
-                    modal_secret_name,
-                    f"QUAIL_SERVER_TOKEN={token}",
-                ]
-                if os.environ.get("HF_TOKEN"):
-                    secret_args.append(f"HF_TOKEN={os.environ['HF_TOKEN']}")
-                sec_proc = await asyncio.create_subprocess_exec(
-                    *secret_args,
-                    cwd=str(repo_root),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                sec_out, _ = await sec_proc.communicate()
-                if sec_proc.returncode != 0:
-                    err = sec_out.decode("utf-8", errors="replace").strip()
-                    modal_state["status"] = "failed"
-                    modal_state["error"] = f"Failed to create Modal secret `{modal_secret_name}`: {err}"
-                    modal_state["logs"].append(modal_state["error"])
-                    return
-
-                deploy_env = {**os.environ, "QUAIL_MODAL_SECRET": modal_secret_name}
-                modal_state["logs"].append(f"$ {' '.join(modal_cmd)} deploy modal_worker/app.py")
-                proc = await asyncio.create_subprocess_exec(
-                    *modal_cmd,
-                    "deploy",
-                    str(modal_app_file),
-                    cwd=str(repo_root),
-                    env=deploy_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                found_url = ""
-                assert proc.stdout is not None
-                async for raw_line in proc.stdout:
-                    line = raw_line.decode("utf-8", errors="replace").rstrip()
-                    if line:
-                        modal_state["logs"].append(line)
-                        m = re.search(r"(https://[A-Za-z0-9._-]+\.modal\.run)", line)
-                        if m:
-                            found_url = m.group(1)
-                            modal_state["url"] = found_url
-                rc = await proc.wait()
-                if rc != 0:
-                    modal_state["status"] = "failed"
-                    modal_state["error"] = f"modal deploy exited with code {rc}"
-                    return
-                if not found_url:
-                    modal_state["status"] = "failed"
-                    modal_state["error"] = "Deploy finished but no https://...modal.run URL was found in output."
-                    return
-
-                cfg.quail_endpoint = found_url
-                cfg.quail_server_token = token
-                save_connection(cfg)
-                modal_state["status"] = "warming"
-                modal_state["logs"].append(f"Connected to {found_url} — warming H100 container & verifying auth…")
-                try:
-                    async with httpx.AsyncClient(timeout=180.0) as http:
-                        r = await http.get(f"{found_url}/health")
-                        r.raise_for_status()
-                        modal_state["logs"].append(f"GPU ready: {r.text}")
-                        # Verify authenticated endpoint works with the newly provisioned token
-                        # (briefly retry on 401 while Modal rotates any warm container from a prior deploy)
-                        auth_status = 0
-                        for _attempt in range(8):
-                            auth_r = await http.post(
-                                f"{found_url}/v1/explain",
-                                json={"sql": "SELECT 1", "tables": {}},
-                                headers={"Authorization": f"Bearer {token}"},
-                            )
-                            auth_status = auth_r.status_code
-                            if auth_status == 200:
-                                modal_state["logs"].append("Auth verified (/v1/explain -> 200 OK).")
-                                break
-                            if auth_status != 401:
-                                break
-                            await asyncio.sleep(2.0)
-                        if auth_status != 200:
-                            modal_state["logs"].append(f"Auth check returned HTTP {auth_status}.")
-                except Exception as exc:
-                    modal_state["logs"].append(f"Warmup note (endpoint still connected): {exc}")
-                modal_state["status"] = "ready"
-            except Exception as exc:
-                modal_state["status"] = "failed"
-                modal_state["error"] = str(exc)
-                modal_state["logs"].append(f"Error: {exc}")
-
-        asyncio.create_task(_run_deploy())
-        return {"status": "deploying", "logs": modal_state["logs"]}
-
-    @app.post("/api/v1/quail/stop-modal")
-    async def quail_stop_modal() -> dict[str, Any]:
-        modal_cmd = _modal_cmd()
-        if not modal_cmd:
-            raise HTTPException(status_code=400, detail="Modal CLI not found on PATH.")
-        modal_state["status"] = "stopping"
-        proc = await asyncio.create_subprocess_exec(
-            *modal_cmd,
-            "app",
-            "stop",
-            "autopsy-gpu",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out, _ = await proc.communicate()
-        text = out.decode("utf-8", errors="replace").strip()
-        cfg.quail_endpoint = None
-        clear_connection(cfg)
-        modal_state["status"] = "idle"
-        modal_state["url"] = ""
-        if text:
-            modal_state["logs"].append(text)
-        return {"stopped": proc.returncode == 0, "output": text, "backend": executor.backend_mode}
 
     @app.post("/api/v1/datasets/{dataset}/agent/chat/stream")
     async def agent_chat_stream(dataset: str, request: Request, body: AgentChatRequest) -> StreamingResponse:

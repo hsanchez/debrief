@@ -352,7 +352,7 @@ export function TraceReaderView({
             <div className="nb-row" key={turn.turn}>
               <div className="nb-gutter">
                 {turn.is_evidence && turn.evidence_label && (
-                  <div className="nb-note-card quail-code">
+                  <div className="nb-note-card ai-code">
                     <div className="mono" style={{ fontSize: 11, fontWeight: 600, color: "var(--plum)" }}>
                       {turn.evidence_label}
                     </div>

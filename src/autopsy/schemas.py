@@ -314,11 +314,3 @@ class ReviewCodesRequest(BaseModel):
     trace_ids: list[str] = Field(default_factory=list)
     raw_code: str | None = None
     status: Literal["accepted", "dismissed", "ai_draft"] = "accepted"
-
-
-class QuailConnectRequest(BaseModel):
-    endpoint: str = Field(min_length=1)
-    token: str | None = None
-    model: str | None = None
-    device: str | None = None
-    warm: bool = True

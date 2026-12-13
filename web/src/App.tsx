@@ -3,7 +3,6 @@ import { api } from "./api";
 import { AxialCodesView } from "./components/AxialCodesView";
 import { CompareView } from "./components/CompareView";
 import { DashboardView, type DraftChart, type SqlProgressEvent } from "./components/DashboardView";
-import { QuailServerModal } from "./components/QuailServerModal";
 import { TraceReaderView } from "./components/TraceReaderView";
 import { TracesView } from "./components/TracesView";
 import { UploadModal } from "./components/UploadModal";
@@ -49,7 +48,6 @@ export default function App() {
   const [openCodes, setOpenCodes] = useState<OpenCodeSummary[]>([]);
   const [liveDrawerOpen, setLiveDrawerOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [gpuModalOpen, setGpuModalOpen] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string>("idle");
   const [codingBusy, setCodingBusy] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -74,14 +72,7 @@ export default function App() {
   } | null>(null);
   const [showRunSql, setShowRunSql] = useState(false);
   const [stoppingRun, setStoppingRun] = useState(false);
-  const [health, setHealth] = useState<{
-    backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
-    quail_endpoint: string;
-    quail_model: string;
-    quail_device: string;
-    inference_provider: string | null;
-    inference_model: string;
-  } | null>(null);
+  const [health, setHealth] = useState<Awaited<ReturnType<typeof api.getHealth>> | null>(null);
   const [draftCharts, setDraftCharts] = useState<DraftChart[]>([]);
   const [sqlProgress, setSqlProgress] = useState<SqlProgressEvent | null>(null);
 
@@ -111,7 +102,7 @@ export default function App() {
     void loadTraces();
   }, [dataset, outcome, model, axialCode, reviewStatus, search, refreshTick]);
 
-  // Live SSE stream subscription + restore any in-flight Quail query on page load
+  // Live SSE stream subscription + restore any in-flight SQL query on page load
   useEffect(() => {
     void api
       .getActiveRun(dataset)
@@ -254,7 +245,7 @@ export default function App() {
           completed_rows: prev?.completed_rows ?? 0,
           total_rows: prev?.total_rows ?? 0,
           sql_text: prev?.sql_text,
-          error: d.error ?? "Quail query failed",
+          error: d.error ?? "SQL query failed",
         }));
         setLiveStatus(`failed: ${d.error ?? "unknown error"}`);
       } catch {
@@ -359,10 +350,6 @@ export default function App() {
   };
 
   const handleStartCoding = async () => {
-    if (health?.backend === "unconfigured" && !health.inference_provider) {
-      setGpuModalOpen(true);
-      return;
-    }
     setCodingBusy(true);
     setStoppingRun(false);
     setLiveStatus("Starting open coding…");
@@ -465,31 +452,19 @@ export default function App() {
           </button>
         )}
         <div style={{ flex: 1 }} />
-        {health?.inference_provider && (
-          <span title={"Trace inference provider: " + health.inference_provider}>
-            {health.inference_model || health.inference_provider}
-          </span>
-        )}
-        {health && !health.inference_provider && (
-          <button
-            className="btn btn-sm"
-            onClick={() => setGpuModalOpen(true)}
-            title={
-              health.backend === "unconfigured"
-                ? "Click to start a Modal H100 GPU or connect a remote Quail server."
-                : `Connected to Quail GPU (${health.backend}): ${health.quail_endpoint || health.quail_device}. Click to manage.`
-            }
-            style={{
-              background: health.backend === "unconfigured" ? "#fef3c7" : "#dcfce7",
-              color: health.backend === "unconfigured" ? "#92400e" : "#166534",
-              borderColor: health.backend === "unconfigured" ? "#fde68a" : "#bbf7d0",
-              fontSize: 11.5,
-            }}
-          >
-            {health.backend === "unconfigured"
-              ? "Start / connect Quail GPU"
-              : `Quail GPU · ${health.quail_model}`}
-          </button>
+        {health && (
+          health.inference_ready ? (
+            <span title={"Trace inference provider: " + health.inference_provider}>
+              {health.inference_model}
+            </span>
+          ) : (
+            <span
+              className="muted"
+              title="Set AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL. For an OpenAI-compatible server, also set AUTOPSY_INFERENCE_BASE_URL. Restart Autopsy after updating the settings."
+            >
+              Model provider needed for AI analysis
+            </span>
+          )
         )}
         {codingBusy ? (
           <button
@@ -933,14 +908,6 @@ export default function App() {
           }}
         />
       )}
-
-      <QuailServerModal
-        open={gpuModalOpen}
-        onClose={() => setGpuModalOpen(false)}
-        onUpdated={() => {
-          void api.getHealth().then(setHealth).catch(() => {});
-        }}
-      />
     </div>
   );
 }

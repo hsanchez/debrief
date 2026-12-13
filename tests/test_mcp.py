@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 
 import pytest
-from fake_quail import FakeQuailExecutor
 
 from autopsy import mcp_server
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
+from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus
 from autopsy.store import StoreRegistry
 
@@ -21,15 +21,21 @@ def test_claude_plugin_manifest_valid() -> None:
     assert manifest["name"] == "autopsy"
     assert (root / ".mcp.json").exists()
     assert (root / "skills" / "error-analysis" / "SKILL.md").exists()
-    assert (root / "skills" / "quail-sql-traces" / "SKILL.md").exists()
+    assert (root / "skills" / "sqlite-ai-sql" / "SKILL.md").exists()
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None)
+async def test_mcp_tools_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocked_provider_settings: Settings
+) -> None:
+    cfg = mocked_provider_settings
     reg = StoreRegistry(str(tmp_path))
+    executor = ProviderExecutor(cfg)
+    monkeypatch.setattr(mcp_server, "_settings", cfg)
     monkeypatch.setattr(mcp_server, "_registry", reg)
-    monkeypatch.setattr(mcp_server, "_loop", ErrorAnalysisLoop(cfg, FakeQuailExecutor(cfg), EventBus()))
+    monkeypatch.setattr(mcp_server, "_inference", executor)
+    monkeypatch.setattr(mcp_server, "_loop", ErrorAnalysisLoop(cfg, executor, EventBus()))
+    monkeypatch.delenv("AUTOPSY_URL", raising=False)
     ds = reg.create_dataset("mcp-demo")
     await seed_demo_dataset(ds)
 
@@ -47,3 +53,34 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     applied = json.loads(await mcp_server.ea_apply_axial_codes("mcp-demo"))
     assert applied["links_written"] >= 1
+
+    sql = json.loads(await mcp_server.ea_run_sql("mcp-demo", "SELECT AI.IF('Check this trace') AS matched"))
+    assert sql["engine"] == "sqlite"
+    assert sql["rows"] == [{"matched": 1}]
+
+    behavior = json.loads(await mcp_server.ea_run_sql(
+        "mcp-demo", "SELECT COUNT(*) AS n FROM behavior_traces"
+    ))
+    assert behavior["rows"] == [{"n": 60}]
+
+    progress: list[dict] = []
+
+    async def capture_progress(dataset: str, payload: dict) -> None:
+        progress.append(payload)
+
+    monkeypatch.setattr(mcp_server, "_emit_sql_progress", capture_progress)
+    invalid = json.loads(await mcp_server.ea_run_sql("mcp-demo", "SELECT missing FROM behavior_traces"))
+    assert "no such column" in invalid["error"]
+    assert progress[-1]["status"] == "error"
+    assert progress[-1]["total_rows"] == 0
+
+    monkeypatch.setattr(mcp_server, "_settings", Settings(storage_uri=str(tmp_path), inference_provider=None))
+    monkeypatch.setattr(mcp_server.httpx, "post", lambda *args, **kwargs: None)
+    chart = json.loads(await mcp_server.ea_create_chart(
+        "mcp-demo", "Recorded counts", sql="SELECT 7 AS count, 'failure' AS axial_code",
+    ))
+    assert chart["chart"]["mosaic_spec"]["plot"][0]["data"] == [{"count": 7, "axial_code": "failure"}]
+    broken_chart = json.loads(await mcp_server.ea_create_chart(
+        "mcp-demo", "Broken query", sql="SELECT missing FROM spans",
+    ))
+    assert "error" in broken_chart

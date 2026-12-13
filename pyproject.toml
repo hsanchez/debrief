@@ -24,19 +24,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-quail = ["quail-engine"]
 vertex = ["google-auth[requests]>=2.0"]
-modal = [
-    "modal>=0.70.0",
-]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
     "ruff>=0.8.0",
 ]
-
-[tool.uv.sources]
-quail-engine = { git = "https://github.com/fsdatalab/quail.git", branch = "main" }
 
 [project.scripts]
 autopsy = "autopsy.cli:app"

@@ -18,7 +18,8 @@ AI_FUNCTIONS = {"IF": "AI_FILTER", "CLASSIFY": "AI_CLASSIFY", "MAP": "AI_MAP"}
 AI_ARITIES = {"AI_FILTER": (1,), "AI_CLASSIFY": (2,), "AI_MAP": (2, 3)}
 SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`"""
-    r"""|\[\s*[\w ]+\s*\]|\bAI\s*\.\s*[A-Za-z_][A-Za-z_0-9]*\b(?=\s*\()"""
+    r"""|\[\s*[\w ]+\s*\]|(?P<ai_operator>\bAI\s*\.\s*[A-Za-z_][A-Za-z_0-9]*\b)(?=\s*\()"""
+    r"""|(?P<ai_udf>\bAI_(?:FILTER|CLASSIFY|MAP)\b)(?=\s*\()"""
     r"""|\bILIKE\b|\[|\]|\{|\}|:""",
     re.DOTALL | re.IGNORECASE,
 )
@@ -34,6 +35,11 @@ class SQLiteQueryError(ValueError):
     """SQLite could not execute the query."""
 
 
+def is_ai_sql(sql: str) -> bool:
+    """Recognize AI calls outside quoted text and comments."""
+    return any(match.lastgroup in {"ai_operator", "ai_udf"} for match in SQL_TOKEN.finditer(sql))
+
+
 def translate_sql(sql: str) -> str:
     """Adapt Quail function names and literal lists to SQLite syntax."""
 
@@ -42,7 +48,7 @@ def translate_sql(sql: str) -> str:
     def replace(match: re.Match[str]) -> str:
         nonlocal object_depth
         token = match[0]
-        if token[:2].upper() == "AI" and "." in token:
+        if match.lastgroup == "ai_operator":
             name = token.split(".", 1)[1].strip().upper()
             if name not in AI_FUNCTIONS:
                 raise SQLiteQueryError(f"AI.{name} is unavailable in the SQLite engine.")

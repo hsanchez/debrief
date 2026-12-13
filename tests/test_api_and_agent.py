@@ -124,25 +124,23 @@ def test_datasette_endpoints_and_agent_panel(tmp_path: Path) -> None:
     acc_traces = client.get("/d/swe-bench-qwen/traces.json?review_status=accepted").json()
     assert acc_traces["total_count"] >= bulk_acc.json()["updated"]
 
-    # Without a Quail GPU backend connected, starting an AI-SQL run returns HTTP 503 (never simulates)
-    if client.get("/api/health").json()["backend"] == "unconfigured":
-        no_gpu = client.post("/api/v1/datasets/swe-bench-qwen/runs", json={"run_type": "open_code_uncoded"})
-        assert no_gpu.status_code == 503
-        assert "No Quail GPU backend" in no_gpu.json()["detail"]
+    health = client.get("/api/health").json()
+    assert health["backend"] == "datafusion"
+    assert health["inference_provider"] is None
+    assert health["inference_ready"] is False
 
-    # Runtime Quail GPU server connect / status / disconnect endpoints
-    qst = client.get("/api/v1/quail/status")
-    assert qst.status_code == 200
-    assert "modal_cli_available" in qst.json()
+    literal = client.get("/d/swe-bench-qwen/sql.json", params={"sql": "SELECT 'AI.IF()' AS literal"})
+    assert literal.json()["engine"] == "datafusion"
+    assert literal.json()["rows"] == [{"literal": "AI.IF()"}]
 
-    conn = client.post(
-        "/api/v1/quail/connect",
-        json={"endpoint": "grpc://127.0.0.1:50051", "model": "qwen4-35b-a3b-fp8", "warm": False},
+    ai_query = {"sql": "SELECT AI . IF('Check this trace') AS matched"}
+    explained = client.get("/d/swe-bench-qwen/sql.json", params={**ai_query, "dry_run": True})
+    assert explained.json()["engine"] == "sqlite"
+    assert client.get("/d/swe-bench-qwen/sql.json", params=ai_query).status_code == 503
+
+    unavailable = client.post(
+        "/api/v1/datasets/swe-bench-qwen/runs", json={"run_type": "open_code_uncoded"}
     )
-    assert conn.status_code == 200
-    assert conn.json()["backend"] == "quail-flight"
-    assert client.get("/api/health").json()["backend"] == "quail-flight"
-
-    disc = client.post("/api/v1/quail/disconnect")
-    assert disc.status_code == 200
-    assert disc.json()["endpoint"] == ""
+    assert unavailable.status_code == 503
+    assert "AUTOPSY_INFERENCE_PROVIDER" in unavailable.json()["detail"]
+    assert client.get("/api/v1/quail/status").status_code == 404

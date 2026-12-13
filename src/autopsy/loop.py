@@ -158,11 +158,7 @@ class EventBus:
 
 
 class PromptCompiler:
-    """Compiles human analyst notes into a compact Quail AI.MAP / fused AI.CLASSIFY query.
-
-    Respects Quail's document-first KV layout ({0} first, instruction suffix after {0}) by
-    distilling each exemplar note into a crisp 1-line example and capping max_tokens=48.
-    """
+    """Compile analyst notes and evidence into SQLite-backed AI-SQL."""
 
     def compile_open_coding(
         self,
@@ -277,9 +273,7 @@ class PromptCompiler:
             "FROM handoff_traces"
         )
 
-    def compile_axial_apply(
-        self, axial_codes: list[dict[str, Any]], *, provider_mode: bool = False
-    ) -> str:
+    def compile_axial_apply(self, axial_codes: list[dict[str, Any]]) -> str:
         """Compile axial evaluations over the evidence windows."""
         active = [a for a in axial_codes if a.get("status") == "active"]
         if not active:
@@ -289,26 +283,16 @@ class PromptCompiler:
         for a in active:
             desc = (a.get("definition") or a["name"]).replace("'", "''")
             alias = ("ax_" + a["slug"]).replace('"', '""')
-            if provider_mode:
-                evaluation = f"AI.MAP(t.span_window, '{desc}')"
-            else:
-                name = a["name"].replace("'", "''")
-                question = f'Does this trace window exhibit "{name}" ({desc})? {{0}}'
-                evaluation = f"AI.IF(PROMPT('{question}', t.span_window))"
-            preds.append(f'       {evaluation} AS "{alias}"')
+            preds.append(f"       AI.MAP(t.span_window, '{desc}') AS \"{alias}\"")
         pred_sql = ",\n".join(preds)
         return f"SELECT t.trace_id,\n{pred_sql}\nFROM coding_windows t;"
 
-    def compile_semantic_divergence(self, *, max_tokens: int | None = None) -> str:
-        """Compile semantic comparison over the paired trace evidence."""
-        if max_tokens is None:
-            instruction = "In one sentence, name the first turn and concrete decision where [FAIL] diverged from [PASS]."
-            max_tokens = 48
-        else:
-            instruction = (
-                "Find the first turn where the traces made different decisions. "
-                "Give its turn number in turn and one short sentence describing what [FAIL] and [PASS] did in summary."
-            )
+    def compile_semantic_divergence(self, *, max_tokens: int = 96) -> str:
+        """Compile semantic comparison over paired trace evidence."""
+        instruction = (
+            "Find the first turn where the traces made different decisions. "
+            "Give its turn number in turn and one short sentence describing what [FAIL] and [PASS] did in summary."
+        )
         escaped = instruction.replace("'", "''")
         return (
             "SELECT p.task_id, p.left_trace_id, p.right_trace_id,\n"
@@ -339,7 +323,7 @@ class ErrorAnalysisLoop:
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.inference_max_tokens if self.settings.inference_provider else self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.inference_max_tokens
         )
         explain_dict: dict[str, Any] = {
             "plan_text": "",
@@ -347,9 +331,9 @@ class ErrorAnalysisLoop:
             "estimated_tokens": 0,
             "estimated_wall_s": 0.0,
             "estimated_usd": 0.0,
-            "model": self.settings.inference_model if self.settings.inference_provider else self.settings.quail_model,
-            "device": self.settings.inference_provider or self.settings.quail_device,
-            "backend": self.executor.backend_mode,
+            "model": self.settings.inference_model,
+            "device": self.executor.backend_mode,
+            "backend": "sqlite",
         }
         if include_explain:
             win_tbl = store.build_trace_windows()
@@ -420,7 +404,7 @@ class ErrorAnalysisLoop:
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.inference_max_tokens if self.settings.inference_provider else self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.inference_max_tokens
         )
         pv = await store.add_prompt_version({"kind": "open_code", **compiled})
 
@@ -594,10 +578,9 @@ class ErrorAnalysisLoop:
 
             pulse = asyncio.create_task(_pulse())
             try:
-                # Quail consumes the complete window table in one query.
                 await _code_query(compiled["compiled_sql"], "trace_windows", window_tbl, "open_code")
                 completion_budget = min(self.settings.inference_max_tokens, 180)
-                if self.settings.inference_provider and completion_budget >= 128:
+                if completion_budget >= 128:
                     window_counts = Counter(window_tbl["trace_id"].to_pylist())
                     review_rows = []
                     review_turns: dict[str, set[int]] = {}
@@ -638,33 +621,32 @@ class ErrorAnalysisLoop:
                         last_metrics["request_completion_unavailable"] = sum(
                             not reviewed for reviewed in reviewed_traces.values()
                         )
-                elif self.settings.inference_provider:
+                else:
                     last_metrics["request_completion_skipped"] = "output_budget"
 
-                if self.settings.inference_provider:
-                    candidates = {
-                        trace["trace_id"]: evidence
-                        for trace in target_rows
-                        if trace["trace_id"] not in coded_traces
-                        and 0 < len(evidence := trace.get("behavior_text") or "") <= _MAX_OPEN_REVIEW_CHARS
-                    }
-                    if candidates:
-                        handoff_rows = await asyncio.to_thread(_handoff_rows, store, candidates)
-                        if handoff_rows:
-                            handoff_sql = self.compiler.compile_handoff_review(
-                                max_tokens=min(self.settings.inference_max_tokens, 96)
-                            )
-                            await _code_query(
-                                handoff_sql,
-                                "handoff_traces",
-                                pa.Table.from_pylist(handoff_rows),
-                                "handoff_review",
-                                review_status=reviewed_handoffs,
-                            )
-                            last_metrics["handoff_review_rows"] = len(handoff_rows)
-                            last_metrics["handoff_review_unavailable"] = sum(
-                                not reviewed for reviewed in reviewed_handoffs.values()
-                            )
+                candidates = {
+                    trace["trace_id"]: evidence
+                    for trace in target_rows
+                    if trace["trace_id"] not in coded_traces
+                    and 0 < len(evidence := trace.get("behavior_text") or "") <= _MAX_OPEN_REVIEW_CHARS
+                }
+                if candidates:
+                    handoff_rows = await asyncio.to_thread(_handoff_rows, store, candidates)
+                    if handoff_rows:
+                        handoff_sql = self.compiler.compile_handoff_review(
+                            max_tokens=min(self.settings.inference_max_tokens, 96)
+                        )
+                        await _code_query(
+                            handoff_sql,
+                            "handoff_traces",
+                            pa.Table.from_pylist(handoff_rows),
+                            "handoff_review",
+                            review_status=reviewed_handoffs,
+                        )
+                        last_metrics["handoff_review_rows"] = len(handoff_rows)
+                        last_metrics["handoff_review_unavailable"] = sum(
+                            not reviewed for reviewed in reviewed_handoffs.values()
+                        )
 
                 unflagged_explanations = {
                     None: "No behavioral failure flagged across turn windows.",
@@ -768,42 +750,19 @@ class ErrorAnalysisLoop:
             return store.get_run(run_id) or run_row
         return run_row
 
-    async def apply_axial_codes_with_quail(self, store: DatasetStore) -> dict[str, Any]:
-        """Run Quail over all traces' open codes + evidence span/message windows."""
+    async def apply_axial_codes(self, store: DatasetStore) -> dict[str, Any]:
+        """Apply each active axial criterion to the recorded trace evidence."""
         self.executor.require_available()
         axial_codes = store.list_axial_codes()
         active = [a for a in axial_codes if a["status"] == "active"]
-        provider_mode = bool(self.settings.inference_provider)
-        sql = self.compiler.compile_axial_apply(active, provider_mode=provider_mode)
-
-        traces = store.read_rows("traces")
-        codes_by_trace = {}
-        if not provider_mode:
-            codes_by_trace = {r["trace_id"]: r for r in store.read_rows("codes") if r.get("is_active", True)}
-        windows: list[dict[str, Any]] = []
-        for t in traces:
-            c = codes_by_trace.get(t["trace_id"]) or {}
-            open_code = c.get("raw_code") or ""
-            ev_quote = c.get("evidence_quote") or ""
-            ev_turn = c.get("evidence_turn") or 0
-            behavior = t.get("behavior_text") or ""
-            if provider_mode:
-                window_text = _axial_excerpt(behavior)
-            else:
-                window_text = (
-                    f"[OPEN CODE] {open_code or 'none'}\n"
-                    f"[EVIDENCE TURN {ev_turn}] {ev_quote}\n"
-                    f"[TRACE WINDOW]\n{behavior[:_AXIAL_EXCERPT_CHARS]}"
-                )
-            windows.append(
-                {
-                    "trace_id": t["trace_id"],
-                    "raw_code": open_code,
-                    "evidence_turn": ev_turn,
-                    "evidence_quote": ev_quote,
-                    "span_window": window_text,
-                }
-            )
+        sql = self.compiler.compile_axial_apply(active)
+        windows = [
+            {
+                "trace_id": trace["trace_id"],
+                "span_window": _axial_excerpt(trace.get("behavior_text") or ""),
+            }
+            for trace in store.read_rows("traces")
+        ]
 
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         query_id = f"{store.slug}:{run_id}"
@@ -837,7 +796,7 @@ class ErrorAnalysisLoop:
                 tables={"coding_windows": window_tbl},
                 batch_rows=64,
                 task_kind="axial_apply",
-                context={"rows": windows, "axial_codes": active, "provider_mode": provider_mode},
+                context={"rows": windows, "axial_codes": active},
             ):
                 last_metrics = metrics
                 completed += len(batch_rows)
@@ -863,7 +822,7 @@ class ErrorAnalysisLoop:
                                 "trace_id": row["trace_id"],
                                 "axial_code_id": m["axial_code_id"],
                                 "axial_slug": m["axial_slug"],
-                                "source": "model_inference" if provider_mode else "quail_if",
+                                "source": "model_inference",
                                 "run_id": run_id,
                                 "confidence": m.get("confidence", 0.92),
                                 "evidence_turn": m.get("evidence_turn", 0),
@@ -880,8 +839,7 @@ class ErrorAnalysisLoop:
         finally:
             self._active_state.pop(store.slug, None)
 
-        if provider_mode:
-            last_metrics["axial_reviews_unavailable"] = len(unavailable_pairs)
+        last_metrics["axial_reviews_unavailable"] = len(unavailable_pairs)
         written = await store.set_trace_axial_codes(new_links, preserve_pairs=unavailable_pairs)
         run_row = {
             "run_id": run_id,
@@ -923,12 +881,10 @@ class ErrorAnalysisLoop:
         left_id: str | None = None,
         right_id: str | None = None,
     ) -> dict[str, Any]:
-        """Run Quail AI.MAP semantic divergence on one pair or all fail/pass task_id pairs."""
+        """Run semantic divergence on one trace pair or all fail/pass task pairs."""
         self.executor.require_available()
         sql = self.compiler.compile_semantic_divergence(
-            max_tokens=(
-                self.settings.inference_comparison_max_tokens if self.settings.inference_provider else None
-            )
+            max_tokens=self.settings.inference_comparison_max_tokens
         )
         pair_ids: list[tuple[str, str]] = []
         if left_id and right_id:
@@ -971,10 +927,9 @@ class ErrorAnalysisLoop:
                     "pair_text": pair_text,
                 }
             )
-            if self.settings.inference_provider:
-                evidence_turns[pair_text] = {
-                    turn["turn"] for detail in (left, right) for turn in detail["turns"]
-                }
+            evidence_turns[pair_text] = {
+                turn["turn"] for detail in (left, right) for turn in detail["turns"]
+            }
             normalization_pairs.append(
                 {
                     "left": {"trace_id": pair_left_id, "task_id": task_id},
@@ -1007,8 +962,8 @@ class ErrorAnalysisLoop:
             "prompt_version_id": "",
             "quail_query_id": query_id,
             "run_type": "divergence",
-            "model": self.settings.inference_model if self.settings.inference_provider else self.settings.quail_model,
-            "device": self.settings.inference_provider or self.settings.quail_device,
+            "model": self.settings.inference_model,
+            "device": self.executor.backend_mode,
             "status": "succeeded",
             "total_rows": len(pair_table_rows),
             "completed_rows": len(results),

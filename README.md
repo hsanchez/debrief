@@ -18,7 +18,12 @@ uv run --no-sync autopsy demo
 
 `autopsy demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
 
+For a development install, run `./tools/install.sh`. It includes the `dev` extra and passes additional options, such as `--extra vertex`, to `uv sync`.
+
 ## Configure model inference
+
+If upgrading from Quail or Modal, use the provider settings below to replace your old connection settings.
+You can remove the old `quail_connection.json` from the storage directory when you finish retiring that connection.
 
 Set `AUTOPSY_INFERENCE_PROVIDER` and `AUTOPSY_INFERENCE_MODEL` before launching Autopsy.
 SQLite runs Autopsy's AI-SQL with the configured model for open coding, axial coding, and semantic comparison. Existing
@@ -45,7 +50,7 @@ Provider-backed axial coding evaluates the recorded trace excerpt against the an
 Cloud providers receive the trace text needed for the selected analysis. Point the
 OpenAI-compatible adapter at a local server to process it locally.
 
-Use the existing SQL API or `ea_run_sql` for both ordinary SQLite SQL and queries with
+With a model provider configured, use the SQL API or `ea_run_sql` for ordinary SQLite SQL and queries with
 `AI.IF`, `AI.CLASSIFY`, and `AI.MAP`. SQLite evaluates joins, filters, aggregates, and CTEs.
 The SQL functions call the configured model as needed and cache validated answers.
 A dry run returns SQLite's query plan without running inference.
@@ -69,10 +74,8 @@ FROM candidates
 WHERE AI.IF(PROMPT('Is there a behavioral failure in this window? {0}', window_text))
 ```
 
-Use SQLite's SQL dialect. The engine accepts Quail text prompts, literal label arrays,
-and label descriptions. Model-internal scoring, document and image functions, and
-Quail's GPU planner are outside this implementation. Each statement evaluates its
-model calls sequentially as SQLite requests them.
+The AI functions accept text prompts, literal label arrays, and label descriptions.
+SQLite evaluates model calls sequentially within each statement.
 
 For ad hoc classification, use `ea_classify_rows` or
 `POST /api/v1/datasets/<dataset>/classify`. Supply candidate `sql` that selects
@@ -95,9 +98,9 @@ WHERE run_id = '<run_id>'
 GROUP BY label
 ```
 
-The optional Quail backend supports legacy `AI.*` SQL when no model provider is
-selected. Run `./tools/install.sh` to install its prebuilt Rust wheel or
-`./tools/install.sh --compile` to build it from source.
+Trace browsing, imports, notes, charts, and ordinary DataFusion SQL remain available
+without a configured model. Use `autopsy serve --model <name>` to override the configured
+model for a run.
 
 ## Workflow
 
@@ -126,39 +129,9 @@ uv run --no-sync autopsy import ~/.claude/projects/my-project/ --dataset my-trac
 uv run --no-sync autopsy serve
 ```
 
-## Connect a Quail GPU for legacy AI-SQL
-
-Trace browsing, notes, SQL queries, and charts run locally on CPU. Quail AI-SQL queries (`AI.MAP`, `AI.CLASSIFY`, and `AI.IF`) require a CUDA GPU (H100, B200, RTX PRO 6000, or L40S). `autopsy` detects a local GPU automatically or connects to a remote GPU worker through `--quail-endpoint`.
-
-### Modal H100 Worker
-
-Click **Connect Quail GPU** in the web viewer to deploy `modal_worker/app.py` on a Modal H100 (`qwen4-35b-a3b-fp8`). The GPU worker scales to zero (shuts down) after 15 minutes of idle time. Deploy the GPU worker from the command line instead:
-
-```bash
-modal deploy modal_worker/app.py
-AUTOPSY_QUAIL_SERVER_TOKEN=<token> \
-  uv run --no-sync autopsy serve --quail-endpoint https://<workspace>--autopsy-gpu-quailworker-web.modal.run
-```
-
-### Self-Hosted GPU Machine
-
-Install and start `quail-server` from [`fsdatalab/quail`](https://github.com/fsdatalab/quail) on your GPU machine:
-
-```bash
-git clone https://github.com/fsdatalab/quail.git
-cd quail && tools/build.sh
-uv run --no-sync quail-server --model qwen4-35b-a3b-fp8 --device h100-sxm --listen 127.0.0.1:50051
-```
-
-Forward port `50051` to your laptop over SSH or Tailscale. Point `autopsy` at the forwarded port:
-
-```bash
-uv run --no-sync autopsy serve --quail-endpoint grpc://127.0.0.1:50051 --model qwen4-35b-a3b-fp8
-```
-
 ## Use the Claude Code Plugin
 
-Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/ea:import`, `/ea:code`, `/ea:axial`, `/ea:query`), and skills (`error-analysis`, `quail-sql-traces`):
+Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/ea:import`, `/ea:code`, `/ea:axial`, `/ea:query`), and skills (`error-analysis`, `sqlite-ai-sql`):
 
 ```bash
 claude --plugin-dir /path/to/autopsy

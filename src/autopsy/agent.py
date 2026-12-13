@@ -252,48 +252,12 @@ def build_agent_context(
             "Use ea_create_chart to display useful aggregates.\n\n"
         )
     return (
-        f"[autopsy context: dataset='{store.slug}'"
-        + (f", currently viewing='{panel_path}'" if panel_path else "")
-        + "]\n\n"
-        "Tables you can query with `ea_run_sql` (DataFusion on CPU, Quail AI-SQL on GPU):\n"
-        f"{schema}\n\n"
-        "What each table is:\n"
-        "- `spans`: one row per message, tool call, or tool result. `kind` is one of "
-        "'system', 'user', 'assistant', 'thinking', 'tool_call', 'tool_result'; `name` is the tool name; "
-        "`content` is the text. Each row carries its trace's `model`, `task_id`, and `domain`.\n"
-        "- `traces`: one row per run, with outcome and grader columns (`outcome`, `reward`, ...).\n"
-        "- `behavior_traces`: `traces` without grader columns; `behavior_text` is the whole run as one long string.\n"
-        "- `trace_windows`: 4-turn slices of each run, for finding the turn where a failure starts.\n\n"
-        "How to work:\n"
-        "The user sees your normal text, not your thinking. Before every `ea_run_sql`, write one or two sentences: "
-        "what you are about to measure and why this query answers it. After the result, write what the numbers say and "
-        "whether that answers the question. Send one query per turn. Do not batch several `ea_run_sql` calls. Stop when "
-        "the question is answered. Three queries is a lot; if something is still open, name the gap instead of searching further.\n\n"
-        "Rules:\n"
-        "1. Answer with plain SQL (filters, `GROUP BY`, regex `~*`) whenever possible; it costs no GPU time.\n"
-        "2. When you need an AI call, run it on the smallest text that answers the question. For questions about "
-        "messages (is the user frustrated, did the agent apologize), call AI on `spans` filtered by `kind` (skip empty "
-        "content and control tokens like '###STOP###') and roll up per trace: `SELECT trace_id, model FROM spans "
-        "WHERE kind = 'user' AND LENGTH(content) > 0 AND content NOT LIKE '###%' GROUP BY trace_id, model "
-        "HAVING BOOL_OR(AI.CLASSIFY(content, [...]) = 'frustrated')`. For a fraction, put `BOOL_OR(...) AS f` in a "
-        "subquery grouped by `trace_id` and count `f` in the outer query.\n"
-        "3. Use `behavior_traces.behavior_text` only for judgments that need the whole run including tool calls, and "
-        "sample with `LIMIT 150` first when more than 250 rows match.\n"
-        "4. Never put a JOIN under an AI call (Quail drops rows); `spans` already has the trace attributes you need.\n"
-        "5. For judgments, prefer `AI.CLASSIFY(content, [{'label': ..., 'description': ...}, ...])` with contrasting labels, "
-        "including a neutral or 'no issue' label, over a bare yes/no `AI.IF`: a vague `AI.IF` says yes to many neutral "
-        "messages, and `BOOL_OR` over ~13 messages per trace turns that noise into a near-100% trace rate. Name what does "
-        "not count in the descriptions. Do not add few-shot examples: on τ²-bench user messages, six examples made `AI.IF` "
-        "flag 89.5% of messages (worse than 42% with no examples) and ran slower, because Quail puts `{0}` first and "
-        "re-reads the example text after every row. Put several AI calls over the same column in one SELECT so Quail "
-        "reads each text once.\n"
-        "6. Before reporting a rate, read 10 to 15 flagged rows and say whether they look right.\n"
-        "7. `ea_run_sql` returns exact `summary` counts over all rows even when `rows` is capped at 100; never re-run "
-        "a query to page through results.\n"
-        "8. After an aggregation or AI-SQL query, call `ea_create_chart` so a chart card appears in the UI.\n"
-        "9. The final reply is the headline number, then a compact table. The sentences before and after each query are "
-        "part of that reply.\n\n"
+        f"[autopsy context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
+        f"Use ea_run_sql to query these tables with DataFusion SQL.\n{schema}\n\n"
+        "AI functions need a configured model provider. Use stored trace fields for counts, "
+        "filters, joins, and aggregates. Use ea_create_chart to display useful aggregates.\n\n"
     )
+
 
 class ClaudeCodeAgentRunner:
     """Invokes the local `claude` CLI (`claude -p --resume <session_id>`) wired to `autopsy-mcp`.
@@ -347,15 +311,9 @@ class ClaudeCodeAgentRunner:
         mcp_env: dict[str, str] = {
             "AUTOPSY_STORAGE_URI": self.settings.storage_uri,
             "AUTOPSY_URL": origin,
-            "AUTOPSY_QUAIL_MODEL": self.settings.quail_model,
-            "AUTOPSY_QUAIL_DEVICE": self.settings.quail_device,
         }
         if self.settings.api_token:
             mcp_env["AUTOPSY_API_TOKEN"] = self.settings.api_token
-        if self.settings.quail_endpoint:
-            mcp_env["AUTOPSY_QUAIL_ENDPOINT"] = self.settings.quail_endpoint
-        if self.settings.quail_server_token:
-            mcp_env["AUTOPSY_QUAIL_SERVER_TOKEN"] = self.settings.quail_server_token
 
         for name in type(self.settings).model_fields:
             if name.startswith("inference_") and (value := getattr(self.settings, name)) is not None:

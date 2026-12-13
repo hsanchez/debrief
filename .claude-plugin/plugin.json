@@ -3,14 +3,14 @@
   "name": "autopsy",
   "displayName": "Autopsy",
   "version": "0.1.0",
-  "description": "Command-line tool, local web viewer, and Claude Code plugin for finding failure patterns in LLM and agent traces using LanceDB and Quail AI-SQL.",
+  "description": "Command-line tool, local web viewer, and Claude Code plugin for finding failure patterns in LLM and agent traces using LanceDB and SQLite AI-SQL.",
   "author": {
     "name": "Full Stack Data Lab (CMU)",
     "url": "https://fsdatalab.github.io/"
   },
   "repository": "https://github.com/ai-evals-course/autopsy",
   "license": "MIT",
-  "keywords": ["quail", "error-analysis", "traces", "lancedb", "evals", "ai-sql"],
+  "keywords": ["sqlite", "error-analysis", "traces", "lancedb", "evals", "ai-sql"],
   "skills": "./skills/",
   "commands": "./commands/",
   "mcpServers": "./.mcp.json"

@@ -1,4 +1,4 @@
-/* Full Stack Data Lab × Quail Design System */
+/* Autopsy design system */
 :root {
   --bg: #fffdfd;
   --surface: #ffffff;
@@ -272,7 +272,7 @@ a:hover {
   color: var(--ink-strong);
 }
 
-.nb-note-card.quail-code {
+.nb-note-card.ai-code {
   border-left-color: var(--plum);
   background: var(--plum-soft);
 }

@@ -393,7 +393,7 @@ class DatasetStore:
             except Exception:
                 timeline = []
 
-            # Overlay Quail evidence turn onto sparkline segments
+            # Overlay open-code evidence turn onto sparkline segments
             ev_turns = {a["evidence_turn"] for a in t_axials if a.get("evidence_turn")}
             if ev_turn:
                 ev_turns.add(ev_turn)
@@ -835,7 +835,7 @@ class DatasetStore:
         return None
 
     async def append_code_batch(self, batch_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Append a batch of streamed open codes from Quail and assign monotonic seq_id."""
+        """Append a batch of streamed open codes and assign monotonic seq_id."""
         if not batch_rows:
             return []
         async with self._lock:
@@ -1066,7 +1066,7 @@ class DatasetStore:
                     "trace_id": lnk["trace_id"],
                     "axial_code_id": lnk["axial_code_id"],
                     "axial_slug": lnk["axial_slug"],
-                    "source": lnk.get("source", "quail_if"),
+                    "source": lnk.get("source", "model_inference"),
                     "run_id": lnk.get("run_id", ""),
                     "confidence": float(lnk.get("confidence", 0.9)),
                     "evidence_turn": int(lnk.get("evidence_turn") or 0),
@@ -1112,7 +1112,7 @@ class DatasetStore:
             return {"deleted_axial_codes": n_codes, "deleted_links": n_links}
 
     # -----------------------------------------------------------------------
-    # Trace Comparisons (Structural + Quail AI.MAP Semantic Divergence)
+    # Trace Comparisons (Structural + Semantic Divergence)
     # -----------------------------------------------------------------------
 
     async def save_comparisons(self, items: list[dict[str, Any]]) -> None:
@@ -1331,7 +1331,7 @@ class DatasetStore:
         skip = {"external_id", "source_format", "prompt_version_tag", "content_hash", "ingested_at",
                 "span_timeline_json", "metadata_json", "agent_name", "source_dataset"}
         return {
-            "spans": [c for c in self._spans_for_quail(None).column_names
+            "spans": [c for c in self._enriched_spans().column_names
                       if c not in {"parent_span_id", "external_span_id", "depth", "metadata_json", "started_at"}],
             "traces": [c for c in full.column_names if c not in skip],
             "behavior_traces": [c for c in self._BEHAVIOR_BASE_COLS if c in beh.column_names and c not in skip] + beh_promoted,
@@ -1342,24 +1342,9 @@ class DatasetStore:
             "trace_axial_codes": ["trace_id", "axial_code_id", "axial_slug", "confidence", "evidence_turn"],
         }
 
-    def _spans_for_quail(self, sql: str | None) -> pa.Table:
-        """Return `spans` with trace-level `model`, `task_id`, and `domain` copied onto each row.
-
-        Quail drops rows when a join sits under an AI call, so span-level AI-SQL needs the
-        trace attributes on the span row itself. Rows are pre-filtered on literal `kind`
-        predicates and unreferenced columns are dropped to keep the upload small.
-        """
-        import pyarrow.compute as pc
-
+    def _enriched_spans(self) -> pa.Table:
+        """Copy trace-level model, task, and domain attributes onto span rows."""
         spans = self.read_arrow("spans")
-        if sql:
-            kinds = set(re.findall(r"\bkind\s*=\s*'([a-z_]+)'", sql, re.IGNORECASE))
-            in_m = re.search(r"\bkind\s+IN\s*\(([^)]*)\)", sql, re.IGNORECASE)
-            if in_m:
-                kinds |= set(re.findall(r"'([a-z_]+)'", in_m.group(1)))
-            if kinds and not re.search(r"\bkind\s*(!=|<>|NOT\s+IN)", sql, re.IGNORECASE):
-                spans = spans.filter(pc.is_in(spans["kind"], pa.array(sorted(kinds))))
-
         traces = self.read_arrow("traces")
         meta: dict[str, dict[str, Any]] = {}
         for tid, model, task_id, mj in zip(
@@ -1379,14 +1364,6 @@ class DatasetStore:
                 vals = [meta.get(t, {}).get(col) for t in tids]
                 spans = spans.append_column(col, pa.array([None if v is None else str(v) for v in vals], type=pa.string()))
 
-        if sql and not re.search(r"SELECT\s+(\w+\.)?\*", sql, re.IGNORECASE):
-            always = {"span_id", "trace_id", "turn_number", "seq", "kind", "name"}
-            keep = [
-                c
-                for c in spans.column_names
-                if c in always or re.search(rf"\b{re.escape(c)}\b", sql, re.IGNORECASE)
-            ]
-            spans = spans.select(keep)
         return spans
 
     def _register_arrow_table(self, ctx: datafusion.SessionContext, name: str, tbl: pa.Table) -> None:
@@ -1577,7 +1554,7 @@ class DatasetStore:
         behavior_tbl: pa.Table | None = None
 
         for name in TABLE_SCHEMAS.keys():
-            arrow_tbl = self._spans_for_quail(None) if name == "spans" else self.read_arrow(name)
+            arrow_tbl = self._enriched_spans() if name == "spans" else self.read_arrow(name)
             if name == "traces":
                 traces_enriched, _ = self._enrich_traces_with_metadata(arrow_tbl, leak_free=False)
                 self._register_arrow_table(ctx, "traces", traces_enriched)
@@ -1607,68 +1584,34 @@ class DatasetStore:
         table = pa.Table.from_batches(batches)
         return table.column_names, table.to_pylist()
 
-    def build_quail_tables(
-        self, sql: str | None = None, *, prune: bool = True
-    ) -> dict[str, pa.Table]:
-        """Return Arrow tables + convenience views (`failed_traces`, `behavior_traces`) for Quail AI-SQL.
-
-        When `sql` is supplied, only tables/views referenced in the query are materialized so large
-        unused tables (such as `spans`) are not serialized over HTTPS unnecessarily.
-        """
+    def build_sqlite_tables(self, sql: str) -> dict[str, pa.Table]:
+        """Materialize only the LanceDB tables and views referenced by the query."""
         import pyarrow.compute as pc
 
         all_names = list(TABLE_SCHEMAS.keys()) + ["failed_traces", "behavior_traces", "trace_windows"]
-        if sql:
-            wanted = {
-                name
-                for name in all_names
-                if re.search(rf"\b{re.escape(name)}\b", sql, re.IGNORECASE)
-            }
-            if not wanted and prune:
-                wanted = {"traces", "failed_traces", "behavior_traces"}
-        else:
-            wanted = {"traces", "failed_traces", "behavior_traces"}
+        wanted = {name for name in all_names if re.search(rf"\b{re.escape(name)}\b", sql, re.IGNORECASE)}
 
         tables: dict[str, pa.Table] = {}
         traces_tbl: pa.Table | None = None
         if wanted & {"traces", "failed_traces", "behavior_traces"}:
             traces_tbl = self.read_arrow("traces")
 
-        def _prune_unused_blobs(tbl: pa.Table) -> pa.Table:
-            """Drop heavy unreferenced text/JSON blob columns to keep HTTPS upload fast."""
-            if not prune or not sql or re.search(r"SELECT\s+\*", sql, re.IGNORECASE):
-                return tbl
-            heavy = ("behavior_text", "outcome_text", "span_timeline_json", "metadata_json")
-            drop = [
-                c
-                for c in heavy
-                if c in tbl.column_names and not re.search(rf"\b{re.escape(c)}\b", sql, re.IGNORECASE)
-            ]
-            if not drop:
-                return tbl
-            return tbl.select([c for c in tbl.column_names if c not in drop])
-
         for name in wanted:
             if name == "trace_windows":
                 tables["trace_windows"] = self.build_trace_windows()
-            elif name == "traces" and traces_tbl is not None:
+            elif name in {"traces", "failed_traces"} and traces_tbl is not None:
                 enriched, _ = self._enrich_traces_with_metadata(traces_tbl, leak_free=False)
-                tables["traces"] = _prune_unused_blobs(enriched)
-            elif name == "failed_traces" and traces_tbl is not None:
-                enriched, _ = self._enrich_traces_with_metadata(traces_tbl, leak_free=False)
-                if enriched.num_rows > 0 and "outcome" in enriched.column_names:
-                    mask = pc.equal(enriched["outcome"], "fail")
-                    tables["failed_traces"] = _prune_unused_blobs(enriched.filter(mask))
-                else:
-                    tables["failed_traces"] = _prune_unused_blobs(enriched)
+                if name == "failed_traces" and enriched.num_rows > 0 and "outcome" in enriched.column_names:
+                    enriched = enriched.filter(pc.equal(enriched["outcome"], "fail"))
+                tables[name] = enriched
             elif name == "behavior_traces" and traces_tbl is not None:
                 beh_enriched, beh_promoted = self._enrich_traces_with_metadata(
                     traces_tbl, leak_free=True
                 )
                 keep = [c for c in self._BEHAVIOR_BASE_COLS if c in beh_enriched.column_names] + beh_promoted
-                tables["behavior_traces"] = _prune_unused_blobs(beh_enriched.select(keep))
+                tables["behavior_traces"] = beh_enriched.select(keep)
             elif name == "spans":
-                tables["spans"] = self._spans_for_quail(sql if prune else None)
+                tables["spans"] = self._enriched_spans()
             elif name in TABLE_SCHEMAS:
                 tables[name] = self.read_arrow(name)
 

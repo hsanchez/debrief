@@ -370,7 +370,7 @@ class ProviderExecutor:
         )
 
     def query_tables(self, store: DatasetStore, sql: str) -> dict[str, pa.Table]:
-        tables = store.build_quail_tables(sql, prune=False)
+        tables = store.build_sqlite_tables(sql)
         labels = self.labels_for_sql(store.slug, sql)
         if labels is not None:
             tables["inference_labels"] = labels

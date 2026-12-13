@@ -23,58 +23,11 @@ export const api = {
     req<{
       status: string;
       storage_uri: string;
-      backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
-      quail_endpoint: string;
-      quail_model: string;
-      quail_device: string;
+      backend: "sqlite" | "datafusion";
+      inference_ready: boolean;
       inference_provider: string | null;
       inference_model: string;
     }>("/api/health"),
-
-  getQuailStatus: () =>
-    req<{
-      backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
-      endpoint: string;
-      model: string;
-      device: string;
-      has_token: boolean;
-      modal_cli_available: boolean;
-      modal_worker_present: boolean;
-      deploy: {
-        status: "idle" | "deploying" | "warming" | "ready" | "failed" | "stopping";
-        url: string;
-        error: string;
-        logs: string[];
-      };
-    }>("/api/v1/quail/status"),
-
-  connectQuail: (body: { endpoint: string; token?: string; model?: string; device?: string; warm?: boolean }) =>
-    req<{
-      backend: string;
-      endpoint: string;
-      model: string;
-      device: string;
-      probe?: { ok: boolean; error?: string; health?: Record<string, unknown> };
-    }>("/api/v1/quail/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-
-  disconnectQuail: () =>
-    req<{ backend: string; endpoint: string }>("/api/v1/quail/disconnect", { method: "POST" }),
-
-  deployModalGpu: (body?: { token?: string; model?: string }) =>
-    req<{ status: string; logs: string[] }>("/api/v1/quail/deploy-modal", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body ?? {}),
-    }),
-
-  stopModalGpu: () =>
-    req<{ stopped: boolean; output: string; backend: string }>("/api/v1/quail/stop-modal", {
-      method: "POST",
-    }),
 
   listDatasets: () => req<{ datasets: Array<{ slug: string; trace_count: number; note_count: number; axial_code_count: number }> }>("/d.json"),
 

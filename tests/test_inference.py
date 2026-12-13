@@ -33,16 +33,20 @@ from autopsy.server import create_app
 from autopsy.store import DatasetStore, StoreRegistry
 
 
-def test_provider_and_workflows_import_without_legacy_executor() -> None:
+def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None:
     subprocess.run(
         [
             sys.executable,
             "-B",
             "-c",
-            "import sys\n"
-            "sys.modules['autopsy.quail_exec'] = None\n"
-            "from autopsy.inference import ProviderExecutor\n"
-            "from autopsy.loop import ErrorAnalysisLoop\n",
+            "import os, sys\n"
+            "os.environ['AUTOPSY_STORAGE_URI'] = sys.argv[1]\n"
+            "for name in ('quail', '_quail_native', 'modal', 'autopsy.quail_exec'):\n"
+            "    sys.modules[name] = None\n"
+            "from autopsy.cli import app\n"
+            "from autopsy.mcp_server import mcp\n"
+            "from autopsy.server import create_app\n",
+            str(tmp_path),
         ],
         check=True,
     )
@@ -166,7 +170,7 @@ async def test_provider_loop_uses_cache_and_existing_result_tables(
     assert third["status"] == "succeeded"
     assert client_calls == previous_calls
 
-    axial = await loop.apply_axial_codes_with_quail(store)
+    axial = await loop.apply_axial_codes(store)
     assert axial["links_written"] == 60
     assert store.read_rows("trace_axial_codes")[0]["source"] == "model_inference"
 
@@ -516,14 +520,14 @@ async def test_provider_axial_matching_checks_quotes_against_behavior(
 
     monkeypatch.setattr(ModelProvider, "generate", generate)
     loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    assert (await loop.apply_axial_codes_with_quail(store))["links_written"] == 1
+    assert (await loop.apply_axial_codes(store))["links_written"] == 1
     old_link = store.read_rows("trace_axial_codes")[0]
     assert old_link["evidence_turn"] == 1
     assert old_link["evidence_quote"] == "Please come back with your PIN."
 
     partial_cfg = cfg.model_copy(update={"inference_model": "partial"})
     loop = ErrorAnalysisLoop(partial_cfg, ProviderExecutor(partial_cfg), EventBus())
-    result = await loop.apply_axial_codes_with_quail(store)
+    result = await loop.apply_axial_codes(store)
     assert result["links_written"] == 1
     assert json.loads(result["run"]["metrics_json"])["axial_reviews_unavailable"] == 1
     links = {row["trace_id"]: row for row in store.read_rows("trace_axial_codes")}
@@ -533,7 +537,7 @@ async def test_provider_axial_matching_checks_quotes_against_behavior(
 
     negative_cfg = cfg.model_copy(update={"inference_model": "negative"})
     loop = ErrorAnalysisLoop(negative_cfg, ProviderExecutor(negative_cfg), EventBus())
-    assert (await loop.apply_axial_codes_with_quail(store))["links_written"] == 0
+    assert (await loop.apply_axial_codes(store))["links_written"] == 0
     assert not store.read_rows("trace_axial_codes")
 
 
@@ -744,6 +748,9 @@ def test_ad_hoc_classification_http_round_trip(tmp_path: Path, monkeypatch) -> N
         )
     )
     with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["backend"] == "sqlite"
+        assert health["inference_ready"] is True
         path = "/api/v1/datasets/demo/classify"
         body = {
             "sql": "SELECT 'row-1' AS row_id, 'hello' AS input_text",
