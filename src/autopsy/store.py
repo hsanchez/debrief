@@ -554,7 +554,10 @@ class DatasetStore:
             "rows": page,
         }
 
-    def get_trace_detail(self, trace_id: str) -> dict[str, Any] | None:
+    def get_trace_detail(
+        self, trace_id: str, *, include_behavior_text: bool = False
+    ) -> dict[str, Any] | None:
+        """Return trace details, with the behavioral digest for internal comparison when requested."""
         safe_id = _escape_sql_str(trace_id)
         rows = self.table("traces").search().where(f"trace_id = '{safe_id}'").limit(1).to_arrow().to_pylist()
         if not rows:
@@ -716,6 +719,7 @@ class DatasetStore:
             "annotations": annotations,
             "turns": turns,
             "compare_candidates": compare_candidates,
+            **({"behavior_text": t.get("behavior_text") or ""} if include_behavior_text else {}),
         }
 
     # -----------------------------------------------------------------------

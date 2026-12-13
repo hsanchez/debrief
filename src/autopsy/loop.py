@@ -656,39 +656,52 @@ class ErrorAnalysisLoop:
         """Run Quail AI.MAP semantic divergence on one pair or all fail/pass task_id pairs."""
         self.executor.require_available()
         sql = self.compiler.compile_semantic_divergence()
-        pairs: list[dict[str, Any]] = []
-
+        pair_ids: list[tuple[str, str]] = []
         if left_id and right_id:
-            ld = store.get_trace_detail(left_id)
-            rd = store.get_trace_detail(right_id)
-            if ld and rd:
-                pairs.append(
-                    {
-                        "left": ld,
-                        "right": rd,
-                        "structural_div_turn": compute_structural_divergence(ld, rd),
-                    }
-                )
+            pair_ids.append((left_id, right_id))
         else:
-            traces = store.read_rows("traces")
             by_task: dict[str, list[dict[str, Any]]] = {}
-            for t in traces:
-                if t.get("task_id"):
-                    by_task.setdefault(t["task_id"], []).append(t)
-            for task_id, group in by_task.items():
-                fails = [t for t in group if t.get("outcome") == "fail"]
-                passes = [t for t in group if t.get("outcome") == "pass"]
+            for trace in store.read_rows("traces"):
+                if trace.get("task_id"):
+                    by_task.setdefault(trace["task_id"], []).append(trace)
+            for group in by_task.values():
+                fails = [trace for trace in group if trace.get("outcome") == "fail"]
+                passes = [trace for trace in group if trace.get("outcome") == "pass"]
                 if fails and passes:
-                    ld = store.get_trace_detail(fails[0]["trace_id"])
-                    rd = store.get_trace_detail(passes[0]["trace_id"])
-                    if ld and rd:
-                        pairs.append(
-                            {
-                                "left": ld,
-                                "right": rd,
-                                "structural_div_turn": compute_structural_divergence(ld, rd),
-                            }
-                        )
+                    pair_ids.append((fails[0]["trace_id"], passes[0]["trace_id"]))
+
+        pair_table_rows: list[dict[str, Any]] = []
+        normalization_pairs: list[dict[str, Any]] = []
+        max_evidence_chars = 4000
+        for pair_left_id, pair_right_id in pair_ids:
+            left = store.get_trace_detail(pair_left_id, include_behavior_text=True)
+            right = store.get_trace_detail(pair_right_id, include_behavior_text=True)
+            if not left or not right:
+                continue
+
+            task_id = left.get("task_id") or ""
+            left_text = left["behavior_text"][:max_evidence_chars]
+            right_text = right["behavior_text"][:max_evidence_chars]
+            pair_table_rows.append(
+                {
+                    "task_id": task_id,
+                    "left_trace_id": pair_left_id,
+                    "right_trace_id": pair_right_id,
+                    "pair_text": (
+                        f"[FAIL {pair_left_id} ({left.get('model', '')})]\n"
+                        f"{left_text}\n\n"
+                        f"[PASS {pair_right_id} ({right.get('model', '')})]\n"
+                        f"{right_text}"
+                    ),
+                }
+            )
+            normalization_pairs.append(
+                {
+                    "left": {"trace_id": pair_left_id, "task_id": task_id},
+                    "right": {"trace_id": pair_right_id},
+                    "structural_div_turn": compute_structural_divergence(left, right),
+                }
+            )
 
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         query_id = f"{store.slug}:{run_id}"
@@ -696,33 +709,17 @@ class ErrorAnalysisLoop:
         results: list[dict[str, Any]] = []
         last_metrics: dict[str, Any] = {}
 
-        if pairs:
-            pair_table_rows = [
-                {
-                    "task_id": p["left"].get("task_id") or "",
-                    "left_trace_id": p["left"]["trace_id"],
-                    "right_trace_id": p["right"]["trace_id"],
-                    "pair_text": (
-                        f"[FAIL {p['left']['trace_id']} ({p['left'].get('model', '')})]\n"
-                        f"{(p['left'].get('behavior_text') or '')[:4000]}\n\n"
-                        f"[PASS {p['right']['trace_id']} ({p['right'].get('model', '')})]\n"
-                        f"{(p['right'].get('behavior_text') or '')[:4000]}"
-                    ),
-                }
-                for p in pairs
-            ]
-            pair_tbl = pa.Table.from_pylist(pair_table_rows)
+        if pair_table_rows:
             async for batch_rows, metrics in self.executor.execute_stream(
                 query_id=query_id,
                 sql=sql,
-                tables={"trace_pairs": pair_tbl},
+                tables={"trace_pairs": pa.Table.from_pylist(pair_table_rows)},
                 batch_rows=32,
                 task_kind="divergence",
-                context={"pairs": pairs},
+                context={"pairs": normalization_pairs},
             ):
                 last_metrics = metrics
-                for r in batch_rows:
-                    results.append({**r, "run_id": run_id})
+                results.extend({**row, "run_id": run_id} for row in batch_rows)
             await store.save_comparisons(results)
 
         run_row = {
@@ -733,7 +730,7 @@ class ErrorAnalysisLoop:
             "model": self.settings.inference_model if self.settings.inference_provider else self.settings.quail_model,
             "device": self.settings.inference_provider or self.settings.quail_device,
             "status": "succeeded",
-            "total_rows": len(pairs),
+            "total_rows": len(pair_table_rows),
             "completed_rows": len(results),
             "sql_text": sql,
             "explain_plan": "",

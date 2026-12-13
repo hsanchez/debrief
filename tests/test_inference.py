@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from autopsy import mcp_server
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
+from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
 from autopsy.inference import (
     Classification,
     Completion,
@@ -159,6 +160,87 @@ async def test_provider_loop_uses_cache_and_existing_result_tables(
         right_id=seed["trace_ids"]["django__14915_sonnet"],
     )
     assert compare["comparisons"][0]["semantic_div_turn"] == 5
+
+
+@pytest.mark.parametrize(("mode", "long_outcome"), [("single", "fail"), ("batch", "pass")])
+def test_comparison_sends_bounded_behavior_and_preserves_trace_detail(
+    tmp_path: Path, monkeypatch, mode: str, long_outcome: str
+) -> None:
+    app = create_app(
+        Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
+    )
+    store = app.state.registry.get_dataset("comparison")
+    grader_marker = "Grader-only scoring rationale"
+    tail_marker = "Evidence beyond the comparison limit"
+    trace_rows = []
+    span_rows = []
+    for outcome in ("fail", "pass"):
+        spans = [RawSpan(turn_number=1, kind="user", content=f"{outcome} observed behavior")]
+        if outcome == long_outcome:
+            spans.extend(
+                RawSpan(turn_number=turn, kind="assistant", content="detail " * 230)
+                for turn in range(2, 5)
+            )
+            spans.append(RawSpan(turn_number=5, kind="assistant", content=tail_marker))
+        trace, normalized_spans = normalize_raw_trace(
+            RawTrace(
+                external_id=outcome,
+                source_format="jsonl",
+                task_id="shared-task",
+                model="test-agent",
+                outcome=outcome,
+                grader_evidence=grader_marker,
+                spans=spans,
+            )
+        )
+        trace_rows.append(trace)
+        span_rows.extend(normalized_spans)
+    assert store.add_traces_and_spans(trace_rows, span_rows)["imported_traces"] == 2
+    left, right = trace_rows
+    for trace in trace_rows:
+        assert grader_marker in trace["outcome_text"]
+    long_trace = left if long_outcome == "fail" else right
+    short_trace = right if long_outcome == "fail" else left
+    assert tail_marker in long_trace["behavior_text"][4000:]
+    assert grader_marker in short_trace["outcome_text"][:4000]
+
+    prompts: list[str] = []
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        prompts.append(prompt)
+        return output(text="Turn 1: The traces took different actions.")
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    left_id, right_id = left["trace_id"], right["trace_id"]
+    detail_path = f"/d/comparison/traces/{left_id}.json"
+    with TestClient(app) as client:
+        detail = client.get(detail_path)
+        assert detail.status_code == 200
+        public_trace = detail.json()
+        assert public_trace["trace_id"] == left_id and public_trace["turns"]
+        assert "behavior_text" not in public_trace and "outcome_text" not in public_trace
+
+        if mode == "single":
+            response = client.post(
+                "/api/v1/datasets/comparison/compare/divergence",
+                params={"left_id": left_id, "right_id": right_id},
+            )
+        else:
+            response = client.post("/api/v1/datasets/comparison/runs", json={"run_type": "divergence"})
+        assert response.status_code == 200, response.text
+        assert client.get(detail_path).json() == public_trace
+
+    result = response.json()
+    assert result["run"]["status"] == "succeeded"
+    assert [(row["left_trace_id"], row["right_trace_id"]) for row in result["comparisons"]] == [
+        (left_id, right_id)
+    ]
+    assert len(prompts) == 1
+    comparison_text = json.loads(prompts[0].partition("\n")[2])["input"]
+    assert left["behavior_text"][:4000] in comparison_text
+    assert right["behavior_text"][:4000] in comparison_text
+    assert tail_marker not in comparison_text
+    assert grader_marker not in comparison_text
 
 
 @pytest.mark.asyncio
