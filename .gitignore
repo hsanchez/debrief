@@ -11,3 +11,10 @@ dist/
 quail-server-data/
 .quail-main/
 *.tsbuildinfo
+
+
+# dotagents
+.scratch/
+PLAN.md
+MEMORY_*.md
+Skillfile
