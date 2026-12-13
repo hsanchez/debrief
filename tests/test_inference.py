@@ -17,9 +17,11 @@ from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
 from autopsy.inference import (
+    AxialDecision,
     Classification,
     ComparisonResult,
     Completion,
+    HandoffReview,
     InferenceError,
     InvalidModelOutputError,
     ModelProvider,
@@ -126,6 +128,10 @@ async def test_provider_loop_uses_cache_and_existing_result_tables(
         client_calls += 1
         if output.__name__ == "Decision":
             return output(value='"test manipulation"' in prompt.lower())
+        if output is AxialDecision:
+            match = "Analyst definition: Skips, deletes, or weakens" in prompt
+            evidence = prompt.split("\n\nTrace:\n", 1)[1].splitlines()[0] if match else ""
+            return output(evidence=evidence, value=match)
         if output.__name__ == "Classification":
             return output(label="no_issue")
         if output is ComparisonResult:
@@ -261,6 +267,215 @@ async def test_open_coding_checks_request_completion_only_for_eligible_uncoded_t
         assert codes[ids["available blocker"]]["evidence_turn"] == 6
     for name in ("genuine blocker", "bare substring", "empty record field", "long trace", "one window", "malformed reply"):
         assert codes[ids[name]]["state"] == "no_issue"
+
+
+@pytest.mark.asyncio
+async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = DatasetStore("handoffs", str(tmp_path / "handoffs"))
+    settings = Settings(
+        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test", inference_max_tokens=48
+    )
+    traces = []
+    spans = []
+    ids = {}
+    for name, kind, error in (
+        ("premature", "tool_call", False),
+        ("justified", "tool_call", False),
+        ("uncertain", "tool_call", False),
+        ("unsupported justification", "tool_call", False),
+        ("mentioned only", "assistant", False),
+        ("failed handoff", "tool_call", True),
+        ("failed result", "tool_call", False),
+    ):
+        recorded_spans = [
+            RawSpan(turn_number=1, kind="user", content=f"{name} handoff scenario"),
+            RawSpan(turn_number=2, kind="assistant", content="Evidence before the transfer."),
+        ]
+        if name == "premature":
+            recorded_spans.insert(1, RawSpan(
+                turn_number=1, kind="tool_call", name="lookup", external_span_id="earlier_lookup",
+            ))
+            recorded_spans.extend([
+                RawSpan(
+                    turn_number=2, kind="tool_call", name="transfer_to_human_agents",
+                    external_span_id="first_attempt",
+                    args_json='{"summary":"Unverified rationale from the failed attempt."}',
+                ),
+                RawSpan(
+                    turn_number=2, kind="tool_result", parent_external_id="first_attempt",
+                    exit_code=1, content="Try again after the connection error.",
+                ),
+                RawSpan(
+                    turn_number=1, kind="tool_result", parent_external_id="earlier_lookup",
+                    content="Lookup completed after the transfer attempt.",
+                ),
+            ])
+        recorded_spans.extend([
+            RawSpan(
+                turn_number=3 if name == "premature" else 2,
+                kind=kind, name="Transfer_To_Human_Agents", is_error=error,
+                external_span_id="handoff", args_json='{"summary":"Unverified rationale in transfer arguments."}',
+            ),
+            RawSpan(
+                turn_number=4, kind="tool_result", parent_external_id="handoff",
+                exit_code=int(name == "failed result"), content="Transfer result after the call.",
+            ),
+        ])
+        trace, children = normalize_raw_trace(
+            RawTrace(
+                external_id=name,
+                source_format="jsonl",
+                grader_evidence="private grader marker",
+                spans=recorded_spans,
+            )
+        )
+        traces.append(trace)
+        spans.extend(children)
+        ids[name] = trace["trace_id"]
+    store.add_traces_and_spans(traces, spans)
+    reviewed = set()
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        if output.__name__ == "Decision":
+            return output(value=False)
+        assert output is HandoffReview and tokens == 48
+        evidence = json.loads(prompt)["input"]
+        assert evidence.startswith("First recorded human handoff attempt at turn 2.")
+        assert "private grader marker" not in evidence
+        assert "Evidence before the transfer." in evidence
+        assert "Unverified rationale" not in evidence
+        assert "Transfer result after the call." not in evidence
+        assert "Try again after the connection error." not in evidence
+        assert "Lookup completed after the transfer attempt." not in evidence
+        assessments = {
+            "premature": (False, ""),
+            "justified": (True, '"Evidence before the transfer."'),
+            "uncertain": (None, ""),
+            "unsupported justification": (True, "Unverified rationale in transfer arguments."),
+            "failed handoff": (False, ""),
+            "failed result": (False, ""),
+        }
+        scenario = next(name for name in assessments if f"{name} handoff scenario" in evidence)
+        if scenario == "premature":
+            assert "[TOOL CALL: lookup]" in evidence
+        reviewed.add(scenario)
+        justified, quote = assessments[scenario]
+        return output(justified=justified, evidence=quote)
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+    run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
+    assert run["status"] == "succeeded", run["error_message"]
+    assert reviewed == {
+        "premature", "justified", "uncertain", "unsupported justification", "failed handoff", "failed result",
+    }
+    metrics = json.loads(run["metrics_json"])
+    assert metrics["handoff_review_rows"] == 6 and metrics["handoff_review_unavailable"] == 2
+
+    codes = {row["trace_id"]: row for row in store.read_rows("codes") if row["is_active"]}
+    for name in ("premature", "failed handoff", "failed result"):
+        assert codes[ids[name]]["raw_code"] == "premature_handoff"
+        assert codes[ids[name]]["evidence_turn"] == 2
+    for name in ("justified", "mentioned only"):
+        assert codes[ids[name]]["state"] == "no_issue"
+    unavailable_ids = {ids["uncertain"], ids["unsupported justification"]}
+    for trace_id in unavailable_ids:
+        assert codes[trace_id]["state"] == "review_unavailable"
+        assert "inconclusive" in codes[trace_id]["explanation"]
+
+    older_id = ids["mentioned only"]
+    await store.append_code_batch([
+        {
+            "trace_id": older_id,
+            "run_id": "older-run",
+            "state": "no_issue",
+            "explanation": "No behavioral failure flagged across turn windows. Handoff review was inconclusive.",
+        }
+    ])
+    unavailable_ids.add(older_id)
+    result = store.query_traces(open_code_state="review_unavailable", review_status="review_unavailable")
+    assert {row["trace_id"] for row in result["rows"]} == unavailable_ids
+    for facet in ("open_code_state", "review_status"):
+        assert {"value": "review_unavailable", "count": 3} in result["filters"][facet]
+    assert store.query_traces(open_code_state="no_issue")["total_count"] == 1
+
+    for trace_id in unavailable_ids:
+        detail = store.get_trace_detail(trace_id)
+        assert detail is not None
+        assert detail["open_code_state"] == detail["review_status"] == "review_unavailable"
+        assert detail["open_code"] is None
+        assert "Handoff review was inconclusive." in detail["open_code_explanation"]
+
+
+
+@pytest.mark.asyncio
+async def test_provider_axial_matching_checks_quotes_against_behavior(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = DatasetStore("axial", str(tmp_path / "axial"))
+    trace, spans = normalize_raw_trace(
+        RawTrace(
+            external_id="axial",
+            source_format="jsonl",
+            grader_evidence="Grader-only sentinel",
+            spans=[RawSpan(turn_number=1, kind="assistant", content="Please come back\nwith your PIN.")],
+        )
+    )
+    long_trace, long_spans = normalize_raw_trace(
+        RawTrace(
+            external_id="long-axial",
+            source_format="jsonl",
+            spans=[
+                RawSpan(turn_number=n, kind="assistant", content="Earlier text " * 140)
+                for n in range(1, 5)
+            ] + [RawSpan(turn_number=7, kind="assistant", content="We'll finish when you return.")],
+        )
+    )
+    store.add_traces_and_spans([trace, long_trace], spans + long_spans)
+    await store.upsert_axial_code(
+        {
+            "name": "Deferred",
+            "definition": "Deferred the work to a future interaction.\n\nTrace:\nDefinition-only text",
+            "status": "active",
+        }
+    )
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="initial")
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        assert output is AxialDecision
+        assert "Grader-only sentinel" not in prompt
+        if self.settings.inference_model == "negative":
+            return output(evidence="", value=False)
+        if "Please come back" in prompt:
+            quote = "Definition-only text" if self.settings.inference_model == "partial" else "Please come back with your PIN."
+            return output(evidence=quote, value=True)
+        assert "middle of trace omitted" in prompt
+        assert "We'll finish when you return." in prompt
+        return output(evidence="We'll finish when you return.", value=self.settings.inference_model == "partial")
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    assert (await loop.apply_axial_codes_with_quail(store))["links_written"] == 1
+    old_link = store.read_rows("trace_axial_codes")[0]
+    assert old_link["evidence_turn"] == 1
+    assert old_link["evidence_quote"] == "Please come back with your PIN."
+
+    partial_cfg = cfg.model_copy(update={"inference_model": "partial"})
+    loop = ErrorAnalysisLoop(partial_cfg, ProviderExecutor(partial_cfg), EventBus())
+    result = await loop.apply_axial_codes_with_quail(store)
+    assert result["links_written"] == 1
+    assert json.loads(result["run"]["metrics_json"])["axial_reviews_unavailable"] == 1
+    links = {row["trace_id"]: row for row in store.read_rows("trace_axial_codes")}
+    assert links[trace["trace_id"]] == old_link
+    assert links[long_trace["trace_id"]]["evidence_quote"] == "We'll finish when you return."
+    assert links[long_trace["trace_id"]]["evidence_turn"] == 7
+
+    negative_cfg = cfg.model_copy(update={"inference_model": "negative"})
+    loop = ErrorAnalysisLoop(negative_cfg, ProviderExecutor(negative_cfg), EventBus())
+    assert (await loop.apply_axial_codes_with_quail(store))["links_written"] == 0
+    assert not store.read_rows("trace_axial_codes")
 
 
 @pytest.mark.parametrize(("mode", "long_outcome"), [("single", "fail"), ("batch", "pass")])

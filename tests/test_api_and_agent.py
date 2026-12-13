@@ -11,7 +11,7 @@ from autopsy.server import create_app
 
 
 def test_datasette_endpoints_and_agent_panel(tmp_path: Path) -> None:
-    app = create_app(Settings(storage_uri=str(tmp_path)))
+    app = create_app(Settings(storage_uri=str(tmp_path), inference_provider=None))
     client = TestClient(app)
 
     # Seed demo dataset

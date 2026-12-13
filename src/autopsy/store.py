@@ -176,6 +176,11 @@ class DatasetStore:
             tid = r["trace_id"]
             prev = by_trace.get(tid)
             if prev is None or r.get("seq_id", 0) > prev.get("seq_id", 0):
+                # Recognize inconclusive handoffs saved by earlier runs.
+                if r.get("state") == "no_issue" and (r.get("explanation") or "").endswith(
+                    " Handoff review was inconclusive."
+                ):
+                    r = {**r, "state": "review_unavailable"}
                 by_trace[tid] = r
         return by_trace
 
@@ -404,8 +409,8 @@ class DatasetStore:
 
             if oc_state == "uncoded":
                 r_status = "accepted" if n_notes > 0 else "uncoded"
-            elif oc_state == "no_issue":
-                r_status = "no_issue"
+            elif oc_state in ("no_issue", "review_unavailable"):
+                r_status = oc_state
             elif explicit_rev == "accepted" or n_notes > 0:
                 r_status = "accepted"
             elif oc_pass == "older":
@@ -467,14 +472,8 @@ class DatasetStore:
         # Compute filter counts across full dataset
         outcome_counts: dict[str, int] = {}
         model_counts: dict[str, int] = {}
-        open_state_counts: dict[str, int] = {"coded": 0, "uncoded": 0, "no_issue": 0}
-        review_status_counts: dict[str, int] = {
-            "accepted": 0,
-            "ai_draft": 0,
-            "stale": 0,
-            "uncoded": 0,
-            "no_issue": 0,
-        }
+        open_state_counts: dict[str, int] = {}
+        review_status_counts: dict[str, int] = {}
         axial_counts: dict[str, int] = {a["slug"]: 0 for a in active_axial}
         axial_none_count = 0
 
@@ -534,11 +533,11 @@ class DatasetStore:
                 "model": [{"value": k, "count": v} for k, v in sorted(model_counts.items())],
                 "open_code_state": [
                     {"value": k, "count": open_state_counts.get(k, 0)}
-                    for k in ("coded", "uncoded", "no_issue")
+                    for k in ("coded", "uncoded", "no_issue", "review_unavailable")
                 ],
                 "review_status": [
                     {"value": k, "count": review_status_counts.get(k, 0)}
-                    for k in ("accepted", "ai_draft", "stale", "uncoded", "no_issue")
+                    for k in ("accepted", "ai_draft", "stale", "uncoded", "no_issue", "review_unavailable")
                 ],
                 "axial_codes": [
                     {
@@ -677,8 +676,8 @@ class DatasetStore:
         explicit_rev = rev.get("code_review_status") or ""
         if oc_state == "uncoded":
             r_status = "accepted" if annotations else "uncoded"
-        elif oc_state == "no_issue":
-            r_status = "no_issue"
+        elif oc_state in ("no_issue", "review_unavailable"):
+            r_status = oc_state
         elif explicit_rev == "accepted" or annotations:
             r_status = "accepted"
         elif oc_pass == "older":
@@ -1053,7 +1052,13 @@ class DatasetStore:
             self._replace_table("trace_axial_codes", new_links)
             return primary
 
-    async def set_trace_axial_codes(self, new_links: list[dict[str, Any]], replace_all: bool = True) -> int:
+    async def set_trace_axial_codes(
+        self,
+        new_links: list[dict[str, Any]],
+        replace_all: bool = True,
+        *,
+        preserve_pairs: set[tuple[str, str]] | None = None,
+    ) -> int:
         async with self._lock:
             now = utc_now()
             formatted = [
@@ -1072,7 +1077,13 @@ class DatasetStore:
                 for lnk in new_links
             ]
             if replace_all:
-                self._replace_table("trace_axial_codes", formatted)
+                kept = []
+                if preserve_pairs:
+                    kept = [
+                        row for row in self.read_rows("trace_axial_codes")
+                        if (row["trace_id"], row["axial_code_id"]) in preserve_pairs
+                    ]
+                self._replace_table("trace_axial_codes", kept + formatted)
             else:
                 existing = self.read_rows("trace_axial_codes")
                 existing_keys = {(r["trace_id"], r["axial_code_id"]) for r in formatted}

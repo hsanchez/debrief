@@ -38,6 +38,10 @@ Set `AUTOPSY_INFERENCE_COMPARISON_MAX_TOKENS` to adjust the output budget for SQ
 
 For short traces that span multiple windows and receive no open code, SQLite-backed open coding also checks whether the agent postponed a request for information already in the trace. This second pass adds one model evaluation per eligible trace, uses at most 180 output tokens and requires `AUTOPSY_INFERENCE_MAX_TOKENS` to be at least 128.
 
+SQLite-backed open coding runs one extra model review for eligible short uncoded traces with a recorded human transfer attempt, including single-window traces. It assesses the behavior leading up to the first transfer attempt with a budget of up to 96 output tokens. Inconclusive reviews appear separately in the trace filters. A failed operation counts as an open code when the record shows an avoidable error in how the agent handled it.
+
+Provider-backed axial coding evaluates the recorded trace excerpt against the analyst's definition and saves a quote for each accepted match. If a decision is unusable, the run records it as unavailable and preserves any existing link for that decision.
+
 Cloud providers receive the trace text needed for the selected analysis. Point the
 OpenAI-compatible adapter at a local server to process it locally.
 

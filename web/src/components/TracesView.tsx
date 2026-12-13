@@ -8,6 +8,7 @@ const REVIEW_LABELS: Record<string, string> = {
   stale: "stale",
   uncoded: "uncoded",
   no_issue: "no issue",
+  review_unavailable: "handoff review inconclusive",
 };
 
 export function TracesView({
@@ -86,6 +87,9 @@ export function TracesView({
         <span style={{ color: "var(--warn)" }}>{rCounts.stale ?? 0} stale (older pass)</span>
         <span>{rCounts.uncoded ?? 0} uncoded</span>
         <span className="soft">{rCounts.no_issue ?? 0} no issue</span>
+        {!!rCounts.review_unavailable && (
+          <span style={{ color: "var(--warn)" }}>{rCounts.review_unavailable} handoff reviews inconclusive</span>
+        )}
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
@@ -309,6 +313,10 @@ export function TracesView({
                 <td>
                   {row.review_status === "uncoded" ? (
                     <span className="chip chip-warn chip-static">uncoded</span>
+                  ) : row.review_status === "review_unavailable" ? (
+                    <span className="chip chip-warn chip-static" title={row.open_code_explanation}>
+                      handoff review inconclusive
+                    </span>
                   ) : row.review_status === "no_issue" ? (
                     <span className="muted mono" style={{ fontSize: 12 }}>
                       no issue

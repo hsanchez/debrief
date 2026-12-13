@@ -9,6 +9,8 @@ from typing import Any, Protocol
 
 import pyarrow as pa
 
+AXIAL_TRACE_GAP = "\n[... middle of trace omitted ...]\n"
+
 AI_FUNC_PATTERN = re.compile(
     r"\bAI\.(IF|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP|PARSE_DOCUMENT|PDF_PAGES|IMAGE|SAE_FEATURES)\b"
     r"|\bAI_(FILTER|SCORE|CLASSIFY|EXTRACT|EXTRACT_SPAN|MAP)\b",
@@ -175,18 +177,32 @@ def _locate_quote_turn(outcome_text: str, quote: str, default_turn: int) -> int:
     return default_turn
 
 
+def _axial_quote_turn(trace: str, quote: str) -> int:
+    """Locate a verified quote in a single unambiguous turn of the excerpt."""
+    turns = set()
+    for section in trace.split(AXIAL_TRACE_GAP):
+        parts = re.split(r"(?m)(^\[TURN (\d{1,9})[^\]\n]*\])", section)
+        for i in range(1, len(parts), 3):
+            if quote in " ".join((parts[i] + parts[i + 2]).split()):
+                turns.add(int(parts[i + 1]))
+    return next(iter(turns)) if len(turns) == 1 else 0
+
+
 def normalize_axial_apply_row(
     row: dict[str, Any],
     axial_codes: list[dict[str, Any]],
     row_lookup: dict[str, dict[str, Any]],
+    *,
+    provider_mode: bool = False,
 ) -> dict[str, Any]:
-    """Unpack boolean `ax_<slug>` columns from AI.IF into axial links."""
+    """Unpack axial quotes or legacy boolean decisions into links."""
     if "matches" in row:
         return row
 
     trace_id = str(row.get("trace_id") or "")
     src = row_lookup.get(trace_id) or {}
     matches: list[dict[str, Any]] = []
+    unavailable = []
     for ac in axial_codes:
         col = f"ax_{ac['slug']}"
         val = row.get(col)
@@ -195,16 +211,25 @@ def normalize_axial_apply_row(
                 if k.lower() == col.lower():
                     val = v
                     break
-        if bool(val):
+        if provider_mode and val is None:
+            unavailable.append(ac["axial_code_id"])
+        elif val:
+            evidence_quote = val if provider_mode else src.get("evidence_quote") or ""
+            evidence_turn = (
+                _axial_quote_turn(src.get("span_window") or "", evidence_quote)
+                if provider_mode else src.get("evidence_turn") or 0
+            )
             matches.append(
                 {
                     "axial_code_id": ac["axial_code_id"],
                     "axial_slug": ac["slug"],
                     "confidence": 1.0,
-                    "evidence_turn": src.get("evidence_turn") or 0,
-                    "evidence_quote": src.get("evidence_quote") or "",
+                    "evidence_turn": evidence_turn,
+                    "evidence_quote": evidence_quote,
                 }
             )
+    if provider_mode:
+        return {"trace_id": trace_id, "matches": matches, "unavailable": unavailable}
     return {"trace_id": trace_id, "matches": matches}
 
 
@@ -246,14 +271,19 @@ def normalize_batch(
 ) -> list[dict[str, Any]]:
     """Shape workflow rows using source rows, axial codes, or trace pairs from context."""
     cleaned = [_strip_table_prefixes(row) for row in raw_rows]
-    if task_kind in ("open_code", "request_completion", "axial_apply"):
+    is_review = task_kind in ("request_completion", "handoff_review")
+    if is_review or task_kind in ("open_code", "axial_apply"):
         lookup = {row["trace_id"]: row for row in context.get("rows", []) if "trace_id" in row}
         if task_kind == "axial_apply":
             axial_codes = context.get("axial_codes", [])
-            return [normalize_axial_apply_row(row, axial_codes, lookup) for row in cleaned]
+            provider_mode = context.get("provider_mode", False)
+            return [
+                normalize_axial_apply_row(row, axial_codes, lookup, provider_mode=provider_mode)
+                for row in cleaned
+            ]
         return [
             {"trace_id": row["trace_id"], "state": "review_unavailable"}
-            if task_kind == "request_completion" and row["open_code"] is None
+            if is_review and row["open_code"] is None
             else normalize_open_code_row(row, lookup)
             for row in cleaned
         ]

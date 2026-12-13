@@ -129,7 +129,7 @@ CODES_SCHEMA = pa.schema(
         pa.field("trace_id", pa.string()),
         pa.field("span_id", pa.string()),
         pa.field("evidence_turn", pa.int32()),
-        pa.field("state", pa.string()),  # 'coded' | 'no_issue'
+        pa.field("state", pa.string()),  # 'coded' | 'no_issue' | 'review_unavailable'
         pa.field("raw_code", pa.string()),
         pa.field("explanation", pa.string()),
         pa.field("evidence_quote", pa.string()),

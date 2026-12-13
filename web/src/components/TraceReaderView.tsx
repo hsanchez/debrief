@@ -172,6 +172,10 @@ export function TraceReaderView({
         </span>
         {detail.review_status === "uncoded" ? (
           <span className="chip chip-warn chip-static">uncoded</span>
+        ) : detail.review_status === "review_unavailable" ? (
+          <span className="chip chip-warn chip-static" title={detail.open_code_explanation}>
+            handoff review inconclusive
+          </span>
         ) : detail.review_status === "no_issue" ? (
           <span className="chip chip-pass chip-static">no issue</span>
         ) : detail.review_status === "accepted" ? (

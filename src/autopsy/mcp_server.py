@@ -82,7 +82,7 @@ def ea_list_traces(
     q: str | None = None,
     limit: int = 25,
 ) -> str:
-    """List traces with optional filters for outcome, axial_code, open_code_state (coded|uncoded|no_issue), model, and full-text search q."""
+    """List traces with optional filters for outcome, axial_code, open_code_state (coded|uncoded|no_issue|review_unavailable), model, and full-text search q."""
     ds = _registry.get_dataset(dataset)
     res = ds.query_traces(
         outcome=outcome,

@@ -14,6 +14,9 @@ export interface TraceAxialLink {
   evidence_quote?: string;
 }
 
+type OpenCodeState = "coded" | "uncoded" | "no_issue" | "review_unavailable";
+type TraceReviewStatus = Exclude<OpenCodeState, "coded"> | "accepted" | "ai_draft" | "stale";
+
 export interface TraceListRow {
   trace_id: string;
   external_id: string;
@@ -27,11 +30,11 @@ export interface TraceListRow {
   summary: string;
   metadata?: Record<string, unknown>;
   span_timeline: TimelineSegment[];
-  open_code_state: "coded" | "uncoded" | "no_issue";
+  open_code_state: OpenCodeState;
   open_code: string | null;
   open_code_pass: "latest" | "older" | null;
   open_code_explanation: string;
-  review_status: "accepted" | "ai_draft" | "stale" | "uncoded" | "no_issue";
+  review_status: TraceReviewStatus;
   human_views: number;
   ai_review_count: number;
   evidence_turn: number | null;
@@ -101,10 +104,11 @@ export interface TraceDetail {
   summary: string;
   metadata?: Record<string, unknown>;
   span_timeline: TimelineSegment[];
-  open_code_state: "coded" | "uncoded" | "no_issue";
+  open_code_state: OpenCodeState;
   open_code: string | null;
   open_code_pass: "latest" | "older" | null;
-  review_status: "accepted" | "ai_draft" | "stale" | "uncoded" | "no_issue";
+  open_code_explanation: string;
+  review_status: TraceReviewStatus;
   human_views: number;
   ai_review_count: number;
   evidence_turn: number | null;

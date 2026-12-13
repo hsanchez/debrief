@@ -37,6 +37,11 @@ class Decision(ModelOutput):
     value: bool
 
 
+class AxialDecision(ModelOutput):
+    evidence: str
+    value: bool
+
+
 class Completion(ModelOutput):
     text: str
 
@@ -53,6 +58,11 @@ class RequestCompletionReview(ModelOutput):
     prior_evidence: str
     status: Literal["completed", "incomplete", "uncertain"]
     evidence_turn: int
+
+
+class HandoffReview(ModelOutput):
+    evidence: str
+    justified: bool | None
 
 
 class Classification(ModelOutput):
@@ -662,6 +672,35 @@ class ProviderExecutor:
             if limit is not None and (not isinstance(limit, int) or limit < 1):
                 raise SQLiteQueryError("AI.MAP token limit must be a positive integer.")
             input_data = {"instruction": second, "input": first}
+            if task_kind == "axial_apply":
+                trace = str(first)
+                normalized_trace = " ".join(trace.split())
+
+                def validate_axial(result: AxialDecision) -> None:
+                    evidence = " ".join(result.evidence.split())
+                    if result.value and (not evidence or evidence not in normalized_trace):
+                        raise InvalidModelOutputError(
+                            "Axial coding returned a match without a quote from the supplied trace."
+                        )
+
+                try:
+                    result, hit = await self._evaluate(
+                        client,
+                        db,
+                        "Read the supplied trace excerpt, including any final assistant messages. "
+                        "Look for any concrete statement or action that satisfies the analyst's definition. "
+                        "In evidence, quote the shortest exact passage that demonstrates a match. "
+                        "Set value to true when that passage matches the definition. "
+                        "Use empty evidence and false if no passage matches.\n"
+                        f"Analyst definition: {second}\n\nTrace:\n{trace}",
+                        AxialDecision,
+                        validate_axial,
+                        tokens=min(96, self.settings.inference_max_tokens),
+                    )
+                except InvalidModelOutputError:
+                    return None, False
+                return (" ".join(result.evidence.split()) if result.value else ""), hit
+
             if task_kind == "divergence":
                 prompt = "Execute the instruction on the supplied input.\n" + json.dumps(input_data)
                 max_tokens = self.settings.inference_comparison_max_tokens
@@ -715,6 +754,32 @@ class ProviderExecutor:
                     return (
                         f"unnecessary_prerequisite | turn {review.evidence_turn} | "
                         "The agent postponed the request for information already present in the trace.",
+                        hit,
+                    )
+                return "no_issue", hit
+
+            if task_kind == "handoff_review":
+                trace = " ".join(str(first).partition("\n")[2].split())
+
+                def validate_handoff(result: HandoffReview) -> None:
+                    evidence = " ".join(result.evidence.strip().strip('"').split())
+                    if result.justified and (not evidence or evidence not in trace):
+                        raise InvalidModelOutputError(
+                            "Handoff review returned a justification without a quote from the supplied trace."
+                        )
+
+                try:
+                    review, hit = await self._evaluate(
+                        client, db, json.dumps(input_data), HandoffReview, validate_handoff, tokens=tokens
+                    )
+                except InvalidModelOutputError:
+                    return None, False
+                if review.justified is None:
+                    return None, hit
+                if not review.justified:
+                    # The SQL row supplies the recorded handoff turn for normalization.
+                    return (
+                        "premature_handoff | turn 0 | The trace shows no supported reason for attempting to transfer the request.",
                         hit,
                     )
                 return "no_issue", hit
