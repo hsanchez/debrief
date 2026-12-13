@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     inference_sql_timeout_s: float = Field(default=120, gt=0)
     inference_sql_ai_limit: int = Field(default=500, ge=1)
     inference_max_tokens: int = Field(default=512, ge=32)
+    inference_comparison_max_tokens: int = Field(default=96, ge=32, le=512)
     inference_json_mode: bool = False
 
     # Open-coding loop tuning

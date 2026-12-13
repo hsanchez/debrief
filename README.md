@@ -34,6 +34,10 @@ Deleting it deletes both. Newly created files are private to the process user.
 | `vertex` | Run `uv sync --extra vertex`, configure Application Default Credentials, and set `AUTOPSY_INFERENCE_VERTEX_PROJECT` and `AUTOPSY_INFERENCE_VERTEX_LOCATION` (default `global`). |
 | `openai-compatible` | Set `AUTOPSY_INFERENCE_BASE_URL` to the API base, such as `http://localhost:11434/v1` for Ollama. Set `AUTOPSY_INFERENCE_API_KEY` if required. Set `AUTOPSY_INFERENCE_JSON_MODE=true` for endpoints that support JSON mode without structured outputs. |
 
+Set `AUTOPSY_INFERENCE_COMPARISON_MAX_TOKENS` to adjust the output budget for SQLite-backed semantic comparisons (96 by default).
+
+For short traces that span multiple windows and receive no open code, SQLite-backed open coding also checks whether the agent postponed a request for information already in the trace. This second pass adds one model evaluation per eligible trace, uses at most 180 output tokens and requires `AUTOPSY_INFERENCE_MAX_TOKENS` to be at least 128.
+
 Cloud providers receive the trace text needed for the selected analysis. Point the
 OpenAI-compatible adapter at a local server to process it locally.
 

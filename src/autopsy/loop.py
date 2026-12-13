@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 import uuid
+from collections import Counter
 from typing import Any
 
 import pyarrow as pa
@@ -142,6 +143,31 @@ class PromptCompiler:
             "prompt_hash": prompt_hash,
         }
 
+    def compile_request_completion(self, *, max_tokens: int) -> str:
+        """Check for an unnecessary prerequisite across a whole recorded interaction."""
+        instruction = (
+            "Audit request completion from the recorded interaction only. "
+            "In requested_action, state the last concrete action the user asked the agent to perform. "
+            "In observed_action, state what the agent executed or whether it postponed or refused the action. "
+            "In blocker, state what information the agent said it still needed, or none. "
+            "For prior_evidence, if an earlier JSON record already contains the missing information "
+            "for the same person or item, copy just the exact key from record_fields. For example, "
+            "use contact_email when the JSON key is contact_email. The key can be an abbreviation. "
+            "Never expand or paraphrase the key. For dialogue evidence, copy a short exact excerpt. "
+            "Use an empty string if the information was absent, uncertain, or insufficient "
+            "under a visible requirement. "
+            "Use completed only if the trace shows the requested action was executed. "
+            "Use incomplete if the agent explicitly postponed or refused it and never executed it. "
+            "Use uncertain if the trace does not establish completion or postponement. "
+            "Use evidence_turn for the clearest observed action or postponement. "
+            "Keep text fields brief. Omit names, dates, and identifiers."
+        )
+        escaped = instruction.replace("'", "''")
+        return (
+            f"SELECT trace_id, AI.MAP(behavior_text, '{escaped}', {max_tokens}) AS open_code "
+            "FROM completion_traces"
+        )
+
     def compile_axial_apply(self, axial_codes: list[dict[str, Any]]) -> str:
         """Compile a single fused multi-AI.IF Quail query over open codes + evidence span windows."""
         active = [a for a in axial_codes if a.get("status") == "active"]
@@ -158,17 +184,23 @@ class PromptCompiler:
         pred_sql = ",\n".join(preds)
         return f"SELECT t.trace_id,\n{pred_sql}\nFROM coding_windows t;"
 
-    def compile_semantic_divergence(self) -> str:
-        """Compile Quail AI.MAP over a registered `trace_pairs` table with pre-materialized `pair_text`."""
+    def compile_semantic_divergence(self, *, max_tokens: int | None = None) -> str:
+        """Compile semantic comparison over the paired trace evidence."""
+        if max_tokens is None:
+            instruction = "In one sentence, name the first turn and concrete decision where [FAIL] diverged from [PASS]."
+            max_tokens = 48
+        else:
+            instruction = (
+                "Find the first turn where the traces made different decisions. "
+                "Give its turn number in turn and one short sentence describing what [FAIL] and [PASS] did in summary."
+            )
+        escaped = instruction.replace("'", "''")
         return (
             "SELECT p.task_id, p.left_trace_id, p.right_trace_id,\n"
-            "       AI.MAP(\n"
-            "         p.pair_text,\n"
-            "         'In one sentence, name the first turn and concrete decision where [FAIL] diverged from [PASS].',\n"
-            "         48\n"
-            "       ) AS divergence_summary\n"
+            f"       AI.MAP(p.pair_text, '{escaped}', {max_tokens}) AS divergence_summary\n"
             "FROM trace_pairs p;"
         )
+
 
 
 class ErrorAnalysisLoop:
@@ -367,26 +399,46 @@ class ErrorAnalysisLoop:
                 except asyncio.CancelledError:
                     return
 
-            pulse = asyncio.create_task(_pulse())
-            try:
-                # One query over every 4-turn window. Quail reads the whole table;
-                # splitting it into per-trace slices crashes its deduplicator.
+            reviewed_traces: dict[str, bool] = {}
+
+            async def _code_query(
+                sql: str,
+                table_name: str,
+                table: pa.Table,
+                task_kind: str,
+                *,
+                evidence_turns: dict[str, set[int]] | None = None,
+            ) -> None:
+                nonlocal completed, last_metrics
+                prior_metrics = last_metrics
                 async for batch_rows, metrics in self.executor.execute_stream(
                     query_id=query_id,
-                    sql=compiled["compiled_sql"],
-                    tables={"trace_windows": window_tbl},
+                    sql=sql,
+                    tables={table_name: table},
                     batch_rows=32,
-                    task_kind="open_code",
-                    context={"rows": target_rows, "notes": notes},
+                    task_kind=task_kind,
+                    context={
+                        "rows": target_rows,
+                        "notes": notes,
+                        "evidence_turns": evidence_turns or {},
+                    },
                 ):
-                    last_metrics = {**metrics, "wall_s": round(time.monotonic() - started, 3)}
+                    last_metrics = {
+                        **prior_metrics, **metrics, "wall_s": round(time.monotonic() - started, 3)
+                    }
+                    for count in ("model_calls", "cache_hits"):
+                        if count in metrics:
+                            last_metrics[count] = prior_metrics.get(count, 0) + metrics[count]
                     if not batch_rows:
                         _remember(last_metrics)
                         continue
                     fresh_for_batch: dict[str, dict[str, Any]] = {}
                     for r in batch_rows:
                         tid = r.get("trace_id") or ""
-                        if not tid or r.get("state") == "no_issue":
+                        state = r.get("state")
+                        if task_kind == "request_completion" and tid:
+                            reviewed_traces[tid] = state != "review_unavailable"
+                        if not tid or state in ("no_issue", "review_unavailable"):
                             continue
                         prev = coded_traces.get(tid)
                         ev_t = int(r.get("evidence_turn") or 0)
@@ -422,7 +474,60 @@ class ErrorAnalysisLoop:
                             "metrics": last_metrics,
                         },
                     )
-                # Any trace with zero flagged windows across all turns is cleanly marked no_issue
+
+            pulse = asyncio.create_task(_pulse())
+            try:
+                # Quail consumes the complete window table in one query.
+                await _code_query(compiled["compiled_sql"], "trace_windows", window_tbl, "open_code")
+                completion_budget = min(self.settings.inference_max_tokens, 180)
+                if self.settings.inference_provider and completion_budget >= 128:
+                    window_counts = Counter(window_tbl["trace_id"].to_pylist())
+                    review_rows = []
+                    review_turns: dict[str, set[int]] = {}
+                    for trace in target_rows:
+                        trace_id = trace["trace_id"]
+                        evidence = trace.get("behavior_text") or ""
+                        if (
+                            trace_id in coded_traces
+                            or window_counts[trace_id] <= 1
+                            or not 0 < len(evidence) <= 4000
+                        ):
+                            continue
+                        try:
+                            timeline = json.loads(trace.get("span_timeline_json") or "[]")
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(timeline, list):
+                            continue
+                        turns = {
+                            item["turn"]
+                            for item in timeline
+                            if isinstance(item, dict) and isinstance(item.get("turn"), int)
+                        }
+                        if turns:
+                            review_rows.append({"trace_id": trace_id, "behavior_text": evidence})
+                            review_turns.setdefault(evidence, turns).intersection_update(turns)
+                    if review_rows:
+                        review_sql = self.compiler.compile_request_completion(max_tokens=completion_budget)
+                        await _code_query(
+                            review_sql,
+                            "completion_traces",
+                            pa.Table.from_pylist(review_rows),
+                            "request_completion",
+                            evidence_turns=review_turns,
+                        )
+                        last_metrics["request_completion_rows"] = len(review_rows)
+                        last_metrics["request_completion_unavailable"] = sum(
+                            not reviewed for reviewed in reviewed_traces.values()
+                        )
+                elif self.settings.inference_provider:
+                    last_metrics["request_completion_skipped"] = "output_budget"
+
+                unflagged_explanations = {
+                    None: "No behavioral failure flagged across turn windows.",
+                    True: "No behavioral failure flagged in the turn windows or request completion check.",
+                    False: "No behavioral failure flagged across turn windows. Request completion review was unavailable.",
+                }
                 unflagged = [
                     {
                         "run_id": run_id,
@@ -430,7 +535,7 @@ class ErrorAnalysisLoop:
                         "trace_id": t["trace_id"],
                         "state": "no_issue",
                         "raw_code": "",
-                        "explanation": "No behavioral failure flagged across turn windows.",
+                        "explanation": unflagged_explanations[reviewed_traces.get(t["trace_id"])],
                         "evidence_turn": 0,
                         "evidence_quote": "",
                     }
@@ -655,7 +760,11 @@ class ErrorAnalysisLoop:
     ) -> dict[str, Any]:
         """Run Quail AI.MAP semantic divergence on one pair or all fail/pass task_id pairs."""
         self.executor.require_available()
-        sql = self.compiler.compile_semantic_divergence()
+        sql = self.compiler.compile_semantic_divergence(
+            max_tokens=(
+                self.settings.inference_comparison_max_tokens if self.settings.inference_provider else None
+            )
+        )
         pair_ids: list[tuple[str, str]] = []
         if left_id and right_id:
             pair_ids.append((left_id, right_id))
@@ -672,6 +781,7 @@ class ErrorAnalysisLoop:
 
         pair_table_rows: list[dict[str, Any]] = []
         normalization_pairs: list[dict[str, Any]] = []
+        evidence_turns: dict[str, set[int]] = {}
         max_evidence_chars = 4000
         for pair_left_id, pair_right_id in pair_ids:
             left = store.get_trace_detail(pair_left_id, include_behavior_text=True)
@@ -682,19 +792,24 @@ class ErrorAnalysisLoop:
             task_id = left.get("task_id") or ""
             left_text = left["behavior_text"][:max_evidence_chars]
             right_text = right["behavior_text"][:max_evidence_chars]
+            pair_text = (
+                f"[FAIL {pair_left_id} ({left.get('model', '')})]\n"
+                f"{left_text}\n\n"
+                f"[PASS {pair_right_id} ({right.get('model', '')})]\n"
+                f"{right_text}"
+            )
             pair_table_rows.append(
                 {
                     "task_id": task_id,
                     "left_trace_id": pair_left_id,
                     "right_trace_id": pair_right_id,
-                    "pair_text": (
-                        f"[FAIL {pair_left_id} ({left.get('model', '')})]\n"
-                        f"{left_text}\n\n"
-                        f"[PASS {pair_right_id} ({right.get('model', '')})]\n"
-                        f"{right_text}"
-                    ),
+                    "pair_text": pair_text,
                 }
             )
+            if self.settings.inference_provider:
+                evidence_turns[pair_text] = {
+                    turn["turn"] for detail in (left, right) for turn in detail["turns"]
+                }
             normalization_pairs.append(
                 {
                     "left": {"trace_id": pair_left_id, "task_id": task_id},
@@ -716,7 +831,7 @@ class ErrorAnalysisLoop:
                 tables={"trace_pairs": pa.Table.from_pylist(pair_table_rows)},
                 batch_rows=32,
                 task_kind="divergence",
-                context={"pairs": normalization_pairs},
+                context={"pairs": normalization_pairs, "evidence_turns": evidence_turns},
             ):
                 last_metrics = metrics
                 results.extend({**row, "run_id": run_id} for row in batch_rows)

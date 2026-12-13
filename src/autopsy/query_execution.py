@@ -246,12 +246,17 @@ def normalize_batch(
 ) -> list[dict[str, Any]]:
     """Shape workflow rows using source rows, axial codes, or trace pairs from context."""
     cleaned = [_strip_table_prefixes(row) for row in raw_rows]
-    if task_kind in ("open_code", "axial_apply"):
+    if task_kind in ("open_code", "request_completion", "axial_apply"):
         lookup = {row["trace_id"]: row for row in context.get("rows", []) if "trace_id" in row}
-        if task_kind == "open_code":
-            return [normalize_open_code_row(row, lookup) for row in cleaned]
-        axial_codes = context.get("axial_codes", [])
-        return [normalize_axial_apply_row(row, axial_codes, lookup) for row in cleaned]
+        if task_kind == "axial_apply":
+            axial_codes = context.get("axial_codes", [])
+            return [normalize_axial_apply_row(row, axial_codes, lookup) for row in cleaned]
+        return [
+            {"trace_id": row["trace_id"], "state": "review_unavailable"}
+            if task_kind == "request_completion" and row["open_code"] is None
+            else normalize_open_code_row(row, lookup)
+            for row in cleaned
+        ]
     if task_kind == "divergence":
         pair_lookup = {
             (p["left"]["trace_id"], p["right"]["trace_id"]): p for p in context.get("pairs", [])

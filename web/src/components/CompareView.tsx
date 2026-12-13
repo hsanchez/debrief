@@ -18,6 +18,7 @@ export function CompareView({
 }) {
   const [data, setData] = useState<ComparePayload | null>(null);
   const [runningDiv, setRunningDiv] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
 
   const load = async () => {
     const res = await api.compareTraces(dataset, leftId, rightId);
@@ -30,9 +31,12 @@ export function CompareView({
 
   const handleRunSemantic = async () => {
     setRunningDiv(true);
+    setSemanticError(null);
     try {
       await api.runSemanticDivergence(dataset, leftId, rightId);
       await load();
+    } catch (error) {
+      setSemanticError(error instanceof Error ? error.message : String(error));
     } finally {
       setRunningDiv(false);
     }
@@ -41,6 +45,8 @@ export function CompareView({
   if (!data) return <p className="muted">Loading comparison…</p>;
 
   const divTurn = data.structural_div_turn;
+  const semanticTurn = data.semantic_divergence && Number.isInteger(data.semantic_div_turn)
+    && data.semantic_div_turn > 0 ? data.semantic_div_turn : null;
 
   return (
     <div>
@@ -57,9 +63,14 @@ export function CompareView({
         </button>
       </div>
 
+      {semanticError && (
+        <div className="callout" role="alert" style={{ marginBottom: 16 }}>{semanticError}</div>
+      )}
       <div className="callout info" style={{ marginBottom: 16 }}>
         <div className="mono" style={{ fontSize: 11, fontWeight: 600, color: "var(--teal)", marginBottom: 4 }}>
-          SEMANTIC DIVERGENCE · SPLITS AT TURN {divTurn}
+          {semanticTurn !== null
+            ? `SEMANTIC DIVERGENCE · TURN ${semanticTurn}`
+            : `STRUCTURAL DIVERGENCE · TURN ${divTurn}`}
         </div>
         {data.semantic_divergence ||
           `Structural alignment shows Turns 1–${Math.max(1, divTurn - 1)} match and the two traces diverge at Turn ${divTurn}. Run a semantic comparison for a one-sentence explanation.`}

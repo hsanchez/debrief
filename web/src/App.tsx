@@ -695,6 +695,7 @@ export default function App() {
         <div style={{ minWidth: 0 }}>
           {comparePair ? (
             <CompareView
+              key={JSON.stringify([dataset, ...comparePair])}
               dataset={dataset}
               leftId={comparePair[0]}
               rightId={comparePair[1]}
