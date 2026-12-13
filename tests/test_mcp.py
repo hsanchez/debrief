@@ -26,7 +26,7 @@ def test_claude_plugin_manifest_valid() -> None:
 
 @pytest.mark.asyncio
 async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = Settings(storage_uri=str(tmp_path))
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None)
     reg = StoreRegistry(str(tmp_path))
     monkeypatch.setattr(mcp_server, "_registry", reg)
     monkeypatch.setattr(mcp_server, "_loop", ErrorAnalysisLoop(cfg, FakeQuailExecutor(cfg), EventBus()))

@@ -280,6 +280,7 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
     traces = []
     spans = []
     ids = {}
+    delayed_result_text = "Lookup returned just before the transfer attempt."
     for name, kind, error in (
         ("premature", "tool_call", False),
         ("justified", "tool_call", False),
@@ -294,10 +295,19 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
             RawSpan(turn_number=2, kind="assistant", content="Evidence before the transfer."),
         ]
         if name == "premature":
-            recorded_spans.insert(1, RawSpan(
-                turn_number=1, kind="tool_call", name="lookup", external_span_id="earlier_lookup",
-            ))
+            recorded_spans[1:1] = [
+                RawSpan(
+                    turn_number=1, kind="tool_call", name="lookup", external_span_id="earlier_lookup",
+                ),
+                RawSpan(
+                    turn_number=1, kind="tool_call", name="lookup", external_span_id="pending_lookup",
+                ),
+            ]
             recorded_spans.extend([
+                RawSpan(
+                    turn_number=1, kind="tool_result", parent_external_id="earlier_lookup",
+                    content=delayed_result_text,
+                ),
                 RawSpan(
                     turn_number=2, kind="tool_call", name="transfer_to_human_agents",
                     external_span_id="first_attempt",
@@ -308,7 +318,7 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
                     exit_code=1, content="Try again after the connection error.",
                 ),
                 RawSpan(
-                    turn_number=1, kind="tool_result", parent_external_id="earlier_lookup",
+                    turn_number=1, kind="tool_result", parent_external_id="pending_lookup",
                     content="Lookup completed after the transfer attempt.",
                 ),
             ])
@@ -359,7 +369,11 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
         }
         scenario = next(name for name in assessments if f"{name} handoff scenario" in evidence)
         if scenario == "premature":
-            assert "[TOOL CALL: lookup]" in evidence
+            call = evidence.index("[TOOL CALL: lookup]")
+            dialogue = evidence.index("Evidence before the transfer.")
+            delayed_result = evidence.index(delayed_result_text)
+            assert call < dialogue < delayed_result
+            assert f"[TURN 1 · USER]\n[TOOL RESULT] {delayed_result_text}" in evidence
         reviewed.add(scenario)
         justified, quote = assessments[scenario]
         return output(justified=justified, evidence=quote)
@@ -408,6 +422,51 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
         assert detail["open_code"] is None
         assert "Handoff review was inconclusive." in detail["open_code_explanation"]
 
+
+
+@pytest.mark.asyncio
+async def test_handoff_review_reports_unavailable_when_rendered_evidence_exceeds_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = DatasetStore("handoff-budget", str(tmp_path / "handoff-budget"))
+    raw = RawTrace(
+        external_id="handoff-budget",
+        source_format="jsonl",
+        spans=[RawSpan(turn_number=1, kind="user", content="Please check the pending items.")],
+    )
+    for turn in range(2, 6):
+        raw.spans.append(RawSpan(
+            turn_number=1, kind="tool_call", name="lookup", external_span_id=f"lookup-{turn}",
+        ))
+    for turn in range(2, 6):
+        raw.spans.extend([
+            RawSpan(turn_number=turn, kind="assistant", content="Recorded progress. " + "x" * 300),
+            RawSpan(
+                turn_number=1, kind="tool_result", parent_external_id=f"lookup-{turn}",
+                content="Lookup result. " + "x" * 300,
+            ),
+        ])
+    raw.spans.append(RawSpan(turn_number=5, kind="tool_call", name="transfer_to_human_agents"))
+
+    trace, _ = normalize_raw_trace(raw)
+    raw.spans[0].content += "x" * (3998 - len(trace["behavior_text"]))
+    trace, spans = normalize_raw_trace(raw)
+    assert len(trace["behavior_text"]) == 3998
+    store.add_traces_and_spans([trace], spans)
+
+    async def generate(self, client, prompt, output, *, tokens=None):
+        assert output.__name__ == "Decision"
+        return output(value=False)
+
+    monkeypatch.setattr(ModelProvider, "generate", generate)
+    cfg = Settings(
+        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test", inference_max_tokens=48,
+    )
+    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
+    run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
+    assert run["status"] == "succeeded", run["error_message"]
+    assert store.read_rows("codes")[0]["state"] == "review_unavailable"
+    assert json.loads(run["metrics_json"])["handoff_review_unavailable"] == 1
 
 
 @pytest.mark.asyncio

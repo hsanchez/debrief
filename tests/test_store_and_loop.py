@@ -54,7 +54,7 @@ async def test_store_crud_and_datafusion_sql(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), rerun_debounce_s=0.05)
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None, rerun_debounce_s=0.05)
     store = DatasetStore("loop-test", str(tmp_path / "loop-test"))
     await seed_demo_dataset(store)
 
@@ -82,7 +82,7 @@ async def test_open_coding_uncoded_first_and_axial_flow(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_structural_and_semantic_divergence(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path))
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None)
     store = DatasetStore("cmp-test", str(tmp_path / "cmp-test"))
     seed = await seed_demo_dataset(store)
     left_id = seed["trace_ids"]["django__14915_qwen"]
@@ -102,7 +102,7 @@ async def test_structural_and_semantic_divergence(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_unconfigured_quail_raises_unavailable_instead_of_simulating(tmp_path: Path) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), quail_endpoint=None)
+    cfg = Settings(storage_uri=str(tmp_path), inference_provider=None, quail_endpoint=None)
     store = DatasetStore("no-gpu", str(tmp_path / "no-gpu"))
     await seed_demo_dataset(store)
     exec_real = QuailExecutor(cfg)

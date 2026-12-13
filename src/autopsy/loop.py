@@ -10,6 +10,7 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import closing
+from itertools import groupby
 from typing import Any
 
 import pyarrow as pa
@@ -57,7 +58,7 @@ def _trace_id_filter(trace_ids: Iterable[str]) -> str:
 
 
 def _handoff_rows(store: DatasetStore, candidates: dict[str, str]) -> list[dict[str, Any]]:
-    """Find and render the spans leading up to each first attempted human transfer."""
+    """Render the spans before each first human-transfer attempt in recorded order."""
     names = ", ".join(f"'{name}'" for name in _HANDOFF_TOOL_NAMES)
     sql = f"""
         SELECT trace_id, turn_number, seq FROM (
@@ -83,26 +84,31 @@ def _handoff_rows(store: DatasetStore, candidates: dict[str, str]) -> list[dict[
     evidence_spans = spans.search().where(_trace_id_filter(handoffs)).select(
         ["trace_id", "turn_number", "seq", "kind", "name", "content", "args_json", "is_error", "exit_code"]
     ).to_list()
-    before_transfer: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    before_transfer: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for span in evidence_spans:
         trace_id = span["trace_id"]
         _, first_attempt_seq = handoffs[trace_id]
         # Tool results can retain an earlier turn number when they arrive later.
         if span["seq"] < first_attempt_seq:
-            before_transfer[trace_id][span["turn_number"]].append(span)
+            before_transfer[trace_id].append(span)
 
     rows = []
     for trace_id, (transfer_turn, _) in handoffs.items():
         prefix = candidates[trace_id].partition("\n\n")[0]
         parts = [prefix] if prefix.startswith("[METADATA]\n") else []
-        turns = before_transfer[trace_id]
-        turns.setdefault(transfer_turn, [])
-        for turn, recorded_spans in sorted(turns.items()):
-            role = "User" if any(span["kind"] == "user" for span in recorded_spans) else "Assistant"
-            parts.append(render_behavior_turn(turn, role, sorted(recorded_spans, key=lambda span: span["seq"])))
+        recorded_spans = sorted(before_transfer[trace_id], key=lambda span: span["seq"])
+        # Every block for a turn keeps that turn's original role label.
+        user_turns = {span["turn_number"] for span in recorded_spans if span["kind"] == "user"}
+        # Group only consecutive spans so late results keep their recorded position.
+        for turn, turn_spans in groupby(recorded_spans, key=lambda span: span["turn_number"]):
+            role = "User" if turn in user_turns else "Assistant"
+            parts.append(render_behavior_turn(turn, role, list(turn_spans)))
+        if not any(span["turn_number"] == transfer_turn for span in recorded_spans):
+            parts.append(render_behavior_turn(transfer_turn, "Assistant", []))
         evidence = "\n\n".join(parts).rstrip()
-        if len(evidence) <= _MAX_OPEN_REVIEW_CHARS:
-            rows.append({"trace_id": trace_id, "behavior_text": evidence, "handoff_turn": transfer_turn})
+        # A NULL excerpt records an over-budget review as unavailable without calling the model.
+        bounded_evidence = evidence if len(evidence) <= _MAX_OPEN_REVIEW_CHARS else None
+        rows.append({"trace_id": trace_id, "behavior_text": bounded_evidence, "handoff_turn": transfer_turn})
     return rows
 
 
