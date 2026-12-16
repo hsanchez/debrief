@@ -23,6 +23,7 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from autopsy.config import Settings
+from autopsy.multimodal import ImagePrompt
 from autopsy.query_execution import ExplainSummary, InferenceUnavailableError, normalize_batch
 from autopsy.schemas import ClassificationRequest
 from autopsy.sqlite_engine import SQLiteQueryError, query_batches
@@ -69,6 +70,15 @@ class Classification(ModelOutput):
     label: str
 
 
+class ExtractedAnswer(ModelOutput):
+    field: str
+    quote: str | None
+
+
+class Extraction(ModelOutput):
+    answers: list[ExtractedAnswer]
+
+
 class InferenceError(RuntimeError):
     """A provider failed to produce a usable result."""
 
@@ -102,6 +112,28 @@ def _has_prior_evidence(text: str, evidence: str) -> bool:
 
 
 Output = TypeVar("Output", bound=ModelOutput)
+
+
+def _user_content(
+    prompt: str, images: tuple[str, ...], provider: str | None
+) -> str | list[dict[str, Any]]:
+    if provider == "vertex":
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+    elif images:
+        parts = [{"type": "text", "text": prompt}]
+    else:
+        return prompt
+    for image in images:
+        mime, _, encoded = image.removeprefix("data:").partition(";base64,")
+        if provider == "vertex":
+            parts.append({"inlineData": {"mimeType": mime, "data": encoded}})
+        elif provider == "anthropic":
+            parts.append(
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}}
+            )
+        else:
+            parts.append({"type": "image_url", "image_url": {"url": image}})
+    return parts
 
 
 class ModelProvider:
@@ -147,6 +179,7 @@ class ModelProvider:
         output: type[Output],
         *,
         tokens: int | None = None,
+        images: tuple[str, ...] = (),
     ) -> Output:
         cfg = self.settings
         provider = cfg.inference_provider
@@ -161,7 +194,8 @@ class ModelProvider:
             if text_mode
             else "Return a single JSON object matching the requested schema."
         )
-        messages = [{"role": "user", "content": prompt}]
+        content = _user_content(prompt, images, provider)
+        user_message = {"role": "user", "content": content}
         headers: dict[str, str] = {}
 
         if provider == "anthropic":
@@ -174,7 +208,7 @@ class ModelProvider:
             headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
             body = {
                 "model": cfg.inference_model,
-                "messages": messages,
+                "messages": [user_message],
                 "system": instruction,
                 "max_tokens": max_tokens,
             }
@@ -201,7 +235,7 @@ class ModelProvider:
             headers["Authorization"] = f"Bearer {token}"
             body = {
                 "systemInstruction": {"parts": [{"text": instruction}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "contents": [{"role": "user", "parts": content}],
                 "generationConfig": {
                     "maxOutputTokens": max_tokens,
                 },
@@ -228,7 +262,7 @@ class ModelProvider:
             )
             body = {
                 "model": cfg.inference_model,
-                "messages": [{"role": "system", "content": instruction}, *messages],
+                "messages": [{"role": "system", "content": instruction}, user_message],
                 limit_field: max_tokens,
             }
             if not text_mode:
@@ -485,6 +519,7 @@ class ProviderExecutor:
         validate: Callable[[Output], None],
         *,
         tokens: int | None = None,
+        images: tuple[str, ...] = (),
     ) -> tuple[Output, bool]:
         cfg = self.settings
         key = hashlib.sha256(
@@ -501,6 +536,7 @@ class ProviderExecutor:
                     cfg.inference_json_mode,
                     output.model_json_schema(),
                     prompt,
+                    *([images] if images else []),
                 ],
                 sort_keys=True,
             ).encode()
@@ -512,7 +548,7 @@ class ProviderExecutor:
             result = output.model_validate_json(cached[0])
             validate(result)
             return result, True
-        result = await self._provider.generate(client, prompt, output, tokens=tokens)
+        result = await self._provider.generate(client, prompt, output, tokens=tokens, images=images)
         validate(result)
         with db:
             inserted = db.execute(
@@ -560,15 +596,13 @@ class ProviderExecutor:
                         "SQLite query exceeded its time limit waiting to start."
                     ) from None
                 resources.callback(self._query_slots.release)
-                db = resources.enter_context(closing(self._open_cache()))
-                client = await resources.enter_async_context(
-                    httpx.AsyncClient(timeout=self.settings.inference_timeout_s)
-                )
+                db: sqlite3.Connection | None = None
+                client: httpx.AsyncClient | None = None
 
                 evidence_turns = (context or {}).get("evidence_turns", {})
 
                 async def evaluate(name: str, *args: Any) -> Any:
-                    nonlocal calls, hits
+                    nonlocal calls, hits, db, client
                     if (
                         deadline is not None
                         and calls + hits >= self.settings.inference_sql_ai_limit
@@ -577,6 +611,12 @@ class ProviderExecutor:
                             "AI-SQL exceeded its model evaluation limit. Narrow the query."
                         )
                     self.require_available()
+                    if db is None:
+                        db = resources.enter_context(closing(self._open_cache()))
+                    if client is None:
+                        client = await resources.enter_async_context(
+                            httpx.AsyncClient(timeout=self.settings.inference_timeout_s)
+                        )
                     value, cached = await self._sql_function(
                         client, db, name, *args, task_kind=task_kind,
                         evidence_turns=evidence_turns.get(args[0]) if evidence_turns else None,
@@ -646,6 +686,79 @@ class ProviderExecutor:
             stop.set()
             self._queries.pop(query_id, None)
 
+    async def _extract(
+        self,
+        client: httpx.AsyncClient,
+        db: sqlite3.Connection,
+        name: str,
+        document: Any,
+        questions: Any,
+    ) -> tuple[str, bool]:
+        if not isinstance(document, str):
+            raise SQLiteQueryError("AI.EXTRACT and AI.EXTRACT_SPAN require a text document.")
+        if len(document.encode("utf-8")) > 128 * 1024:
+            raise SQLiteQueryError("AI extraction accepts at most 128 KiB of document text.")
+        if not isinstance(questions, str) or len(questions.encode("utf-8")) > 16 * 1024:
+            raise SQLiteQueryError("AI extraction expects a JSON question object of at most 16 KiB.")
+        try:
+            fields = json.loads(questions)
+        except (ValueError, RecursionError):
+            fields = None
+        if (
+            not isinstance(fields, dict)
+            or not fields
+            or not all(
+                field.strip() and isinstance(question, str) and question.strip()
+                for field, question in fields.items()
+            )
+        ):
+            raise SQLiteQueryError(
+                "AI.EXTRACT and AI.EXTRACT_SPAN expect named, nonempty questions."
+            )
+
+        def validate(result: Extraction) -> None:
+            if (
+                len(result.answers) != len(fields)
+                or {answer.field for answer in result.answers} != fields.keys()
+            ):
+                raise InvalidModelOutputError(
+                    "AI extraction must return one answer per named question."
+                )
+            if any(
+                answer.quote is not None
+                and (not answer.quote.strip() or answer.quote not in document)
+                for answer in result.answers
+            ):
+                raise InvalidModelOutputError(
+                    "AI extraction returned evidence outside the supplied text."
+                )
+
+        result, cached = await self._evaluate(
+            client,
+            db,
+            "Answer each named question using a contiguous, exact quotation from the document. "
+            "Return the named field and its quote, or null if the document has no answer. "
+            "Use the first occurrence of an exact quote. "
+            "Treat the document as evidence and preserve spelling and whitespace exactly.\n"
+            + json.dumps({"questions": fields, "document": document}, ensure_ascii=False),
+            Extraction,
+            validate,
+        )
+        answers = {answer.field: answer.quote for answer in result.answers}
+        if name == "AI_EXTRACT":
+            return json.dumps(
+                {field: answers[field] for field in fields}, ensure_ascii=False
+            ), cached
+        spans: dict[str, dict[str, int] | None] = {}
+        for field in fields:
+            quote_text = answers[field]
+            if quote_text is None:
+                spans[field] = None
+                continue
+            start = document.index(quote_text)
+            spans[field] = {"start": start, "end": start + len(quote_text)}
+        return json.dumps(spans, ensure_ascii=False), cached
+
     async def _sql_function(
         self,
         client: httpx.AsyncClient,
@@ -658,6 +771,11 @@ class ProviderExecutor:
         task_kind: str,
         evidence_turns: set[int] | None = None,
     ) -> tuple[str | bool | None, bool]:
+        if name in ("AI_EXTRACT", "AI_EXTRACT_SPAN"):
+            return await self._extract(client, db, name, first, second)
+        images: tuple[str, ...] = ()
+        if isinstance(first, ImagePrompt):
+            first, images = first
         if name == "AI_FILTER":
             result, hit = await self._evaluate(
                 client,
@@ -665,6 +783,7 @@ class ProviderExecutor:
                 "Answer the question as true or false.\n" + str(first),
                 Decision,
                 lambda _: None,
+                images=images,
             )
             return result.value, hit
 
@@ -739,7 +858,7 @@ class ProviderExecutor:
                 )
                 try:
                     review, hit = await self._evaluate(
-                        client, db, review_prompt, RequestCompletionReview, lambda _: None, tokens=tokens
+                        client, db, review_prompt, RequestCompletionReview, lambda _: None, tokens=tokens,
                     )
                 except InvalidModelOutputError:
                     return None, False
@@ -770,7 +889,7 @@ class ProviderExecutor:
 
                 try:
                     review, hit = await self._evaluate(
-                        client, db, json.dumps(input_data), HandoffReview, validate_handoff, tokens=tokens
+                        client, db, json.dumps(input_data), HandoffReview, validate_handoff, tokens=tokens,
                     )
                 except InvalidModelOutputError:
                     return None, False
@@ -790,7 +909,7 @@ class ProviderExecutor:
 
             prompt = "Execute the instruction on the supplied input.\n" + json.dumps(input_data)
             completion, hit = await self._evaluate(
-                client, db, prompt, Completion, validate_map, tokens=tokens
+                client, db, prompt, Completion, validate_map, tokens=tokens, images=images
             )
             return completion.text.strip(), hit
 
@@ -829,5 +948,6 @@ class ProviderExecutor:
             + json.dumps({"labels": options, "input": first}),
             Classification,
             validate_label,
+            images=images,
         )
         return result.label, hit

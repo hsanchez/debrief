@@ -127,7 +127,7 @@ async def test_provider_loop_uses_cache_and_existing_result_tables(
     cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
     client_calls = 0
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         nonlocal client_calls
         client_calls += 1
         if output.__name__ == "Decision":
@@ -224,7 +224,7 @@ async def test_open_coding_checks_request_completion_only_for_eligible_uncoded_t
 
     reviewed = []
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         assert "grader-only sentinel" not in prompt
         if output.__name__ == "Decision":
             return output(value="already coded" in prompt)
@@ -351,7 +351,7 @@ async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
     store.add_traces_and_spans(traces, spans)
     reviewed = set()
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         if output.__name__ == "Decision":
             return output(value=False)
         assert output is HandoffReview and tokens == 48
@@ -458,7 +458,7 @@ async def test_handoff_review_reports_unavailable_when_rendered_evidence_exceeds
     assert len(trace["behavior_text"]) == 3998
     store.add_traces_and_spans([trace], spans)
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         assert output.__name__ == "Decision"
         return output(value=False)
 
@@ -506,7 +506,7 @@ async def test_provider_axial_matching_checks_quotes_against_behavior(
     )
     cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="initial")
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         assert output is AxialDecision
         assert "Grader-only sentinel" not in prompt
         if self.settings.inference_model == "negative":
@@ -678,7 +678,7 @@ async def test_provider_cancel_does_not_turn_unfinished_windows_into_clean_trace
     started = asyncio.Event()
     finished = asyncio.Event()
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         if stage == "review" and output.__name__ == "Decision":
             return output(value=False)
         if stage == "review":
@@ -727,7 +727,7 @@ def test_incomplete_provider_configuration_returns_service_unavailable(
 def test_ad_hoc_classification_http_round_trip(tmp_path: Path, monkeypatch) -> None:
     calls = 0
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         nonlocal calls
         calls += 1
         if "provider-error" in prompt:
@@ -803,7 +803,7 @@ async def test_mcp_ai_sql_reuses_repeated_model_calls(tmp_path: Path, monkeypatc
     monkeypatch.setattr(mcp_server, "_registry", StoreRegistry(cfg.storage_uri))
     calls = 0
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         nonlocal calls
         calls += 1
         return output(label="positive")
@@ -919,7 +919,7 @@ async def test_ad_hoc_evaluation_budget_and_chart_failure(tmp_path: Path, monkey
     monkeypatch.setattr(mcp_server, "_registry", registry)
     calls = 0
 
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         nonlocal calls
         calls += 1
         return output(text="ok")

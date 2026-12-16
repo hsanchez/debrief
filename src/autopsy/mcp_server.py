@@ -21,6 +21,7 @@ from autopsy.config import get_settings
 from autopsy.importers import import_path_into_store
 from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
+from autopsy.multimodal import encode_blob_rows
 from autopsy.schemas import ClassificationRequest
 from autopsy.sqlite_engine import is_ai_sql
 from autopsy.store import StoreRegistry
@@ -239,6 +240,17 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
             t0 = time.monotonic()
             rows: list[dict[str, Any]] = []
 
+            sql_preview = sql.strip()[:2048]
+
+            def sample_rows() -> list[dict[str, Any]]:
+                return [
+                    {
+                        column: value[:256] + "…" if isinstance(value, str) and len(value) > 256 else value
+                        for column, value in list(row.items())[:16]
+                    }
+                    for row in rows[-6:]
+                ]
+
             async def _heartbeat() -> None:
                 while True:
                     await _emit_sql_progress(
@@ -246,12 +258,12 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                         {
                             "query_id": qid,
                             "status": "streaming" if rows else "running",
-                            "sql": sql.strip(),
+                            "sql": sql_preview,
                             "rows_done": len(rows),
                             "total_rows": 0,
                             "elapsed_s": round(time.monotonic() - t0, 1),
                             "model": model_name,
-                            "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
+                            "sample_rows": sample_rows(),
                         },
                     )
                     await asyncio.sleep(5.0)
@@ -262,7 +274,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                 async for batch, _ in _inference.execute_stream(
                     query_id=qid, sql=sql, tables=tbls, batch_rows=64, task_kind="sql"
                 ):
-                    rows.extend(batch)
+                    rows.extend(encode_blob_rows(batch))
                     now_m = time.monotonic()
                     if now_m - last_emit >= 0.4 or len(rows) <= 64:
                         last_emit = now_m
@@ -271,12 +283,12 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                             {
                                 "query_id": qid,
                                 "status": "streaming",
-                                "sql": sql.strip(),
+                                "sql": sql_preview,
                                 "rows_done": len(rows),
                                 "total_rows": 0,
                                 "elapsed_s": round(now_m - t0, 1),
                                 "model": model_name,
-                                "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
+                                "sample_rows": sample_rows(),
                             },
                         )
             except Exception as run_exc:
@@ -285,13 +297,13 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                     {
                         "query_id": qid,
                         "status": "error",
-                        "sql": sql.strip(),
+                        "sql": sql_preview,
                         "rows_done": len(rows),
                         "total_rows": 0,
                         "elapsed_s": round(time.monotonic() - t0, 1),
                         "model": model_name,
                         "error": str(run_exc),
-                        "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
+                        "sample_rows": sample_rows(),
                     },
                 )
                 raise
@@ -303,12 +315,12 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                 {
                     "query_id": qid,
                     "status": "done",
-                    "sql": sql.strip(),
+                    "sql": sql_preview,
                     "rows_done": len(rows),
                     "total_rows": len(rows),
                     "elapsed_s": round(time.monotonic() - t0, 1),
                     "model": model_name,
-                    "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
+                    "sample_rows": sample_rows(),
                 },
             )
             # Compute exact summaries over ALL returned rows so Claude never loses counts past rows[:100]
@@ -324,6 +336,8 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                     if c in ("trace_id", "window_id", "task_id", "behavior_text", "outcome_text", "content", "window_text", "summary"):
                         continue
                     vals = [r.get(c) for r in rows]
+                    if any(isinstance(v, str) and (len(v) > 256 or v.startswith("data:")) for v in vals):
+                        continue
                     if all(isinstance(v, bool) or v is None for v in vals) and any(isinstance(v, bool) for v in vals):
                         bool_cols.append(c)
                         t_cnt = sum(1 for v in vals if v is True)
@@ -342,8 +356,9 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
                             grp: dict[str, list[bool]] = {}
                             for r in rows:
                                 v = r.get(bcol)
-                                if isinstance(v, bool):
-                                    grp.setdefault(str(r.get(gcol)), []).append(v)
+                                group = str(r.get(gcol))
+                                if isinstance(v, bool) and len(group) <= 256 and not group.startswith("data:"):
+                                    grp.setdefault(group, []).append(v)
                             breakdowns[f"{bcol}_by_{gcol}"] = [
                                 {
                                     gcol: gk,

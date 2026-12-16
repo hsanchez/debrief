@@ -17,7 +17,7 @@ from autopsy.inference import (
 
 @pytest.fixture
 def mocked_provider_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    async def generate(self, client, prompt, output, *, tokens=None):
+    async def generate(self, client, prompt, output, *, tokens=None, images=()):
         if output is Decision:
             return output(value=True)
         if output is Classification:

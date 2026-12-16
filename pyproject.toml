@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 vertex = ["google-auth[requests]>=2.0"]
+media = ["pillow>=11.3", "pypdfium2>=4.30"]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",

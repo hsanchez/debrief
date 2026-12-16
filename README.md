@@ -74,8 +74,33 @@ FROM candidates
 WHERE AI.IF(PROMPT('Is there a behavioral failure in this window? {0}', window_text))
 ```
 
-The AI functions accept text prompts, literal label arrays, and label descriptions.
+`AI.EXTRACT(text, {'field': 'Question'})` returns exact quotes in a JSON object.
+`AI.EXTRACT_SPAN` returns the same fields with zero-based character offsets and an
+exclusive end. When a quote occurs more than once, the span identifies its first occurrence.
+Use `json_extract(result, '$.field')` to read a field. Missing answers are JSON null.
+Extraction accepts up to 128 KiB of text and 16 KiB of questions per call.
 SQLite evaluates model calls sequentially within each statement.
+
+Install the CPU-only media extra with `uv sync --inexact --extra media`.
+Run the media tests with `uv run --extra dev --extra media pytest`.
+The media operators accept BLOBs and run without a configured model.
+HTTP access to media SQL follows the same origin and token rules as model-backed SQL.
+
+- `AI.PARSE_DOCUMENT(pdf)` extracts embedded PDF text and separates pages with form feeds.
+  It reads up to 64 pages. Scanned pages with no embedded text return empty page text.
+- `AI.PDF_PAGES(pdf[, longest_edge[, first[, last]]])` returns a JSON array of numbered
+  pages and PNG data URLs. Defaults are 1536 pixels, page 1, and the end of the document.
+  Choose an edge from 32 to 8192 pixels in multiples of 32. Read individual pages with
+  `json_each`. Each PDF call accepts at most 64 pages and 8 MiB of output.
+- `AI.IMAGE(image, longest_edge)` accepts PNG or JPEG BLOBs or data URLs. It returns a BLOB
+  in the original format, unchanged when the image already fits the requested size.
+  Unreadable BLOBs return SQL NULL. HTTP JSON, JSONL, CSV, and MCP encode returned BLOBs as data URLs.
+
+Pass an image BLOB to `AI.MAP`, `AI.CLASSIFY`, or `AI.IF(PROMPT(...))` with a vision-capable
+model. For a rendered PDF page, convert its data URL to a BLOB with
+`AI.IMAGE(json_extract(page.value, '$.image'), 1024)`. A vision prompt accepts up to
+eight images and 8 MiB of encoded attachments. Media operations have a 30-second
+time limit per call and a 64-operation limit per query.
 
 For ad hoc classification, use `ea_classify_rows` or
 `POST /api/v1/datasets/<dataset>/classify`. Supply candidate `sql` that selects

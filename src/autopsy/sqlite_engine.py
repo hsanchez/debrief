@@ -1,4 +1,4 @@
-"""Execute Quail-style text inference queries on a private SQLite connection."""
+"""Execute Quail-style AI queries on a private SQLite connection."""
 
 from __future__ import annotations
 
@@ -8,18 +8,45 @@ import sqlite3
 import time
 from collections.abc import Callable, Generator
 from contextlib import closing
+from functools import partial
+from secrets import token_bytes
 from threading import Event
 from typing import Any, cast
 
 import pyarrow as pa
 import regex
 
-AI_FUNCTIONS = {"IF": "AI_FILTER", "CLASSIFY": "AI_CLASSIFY", "MAP": "AI_MAP"}
-AI_ARITIES = {"AI_FILTER": (1,), "AI_CLASSIFY": (2,), "AI_MAP": (2, 3)}
+from autopsy.media import (
+    MediaOperatorError,
+    run_media_operator,
+)
+from autopsy.multimodal import ImagePrompt, pack_prompt, unpack_input, validate_attachments
+
+MODEL_ARITIES = {
+    "AI_FILTER": (1,),
+    "AI_CLASSIFY": (2,),
+    "AI_MAP": (2, 3),
+    "AI_EXTRACT": (2,),
+    "AI_EXTRACT_SPAN": (2,),
+}
+MEDIA_ARITIES = {
+    "AI_PARSE_DOCUMENT": (1,),
+    "AI_PDF_PAGES": (1, 2, 3, 4),
+    "AI_IMAGE": (2,),
+}
+AI_FUNCTIONS = {
+    "IF": "AI_FILTER",
+    **{
+        name.removeprefix("AI_"): name
+        for name in (*MODEL_ARITIES, *MEDIA_ARITIES)
+        if name != "AI_FILTER"
+    },
+}
+_AI_ALIASES = "|".join(sorted((*MODEL_ARITIES, *MEDIA_ARITIES), key=len, reverse=True))
 SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`"""
     r"""|\[\s*[\w ]+\s*\]|(?P<ai_operator>\bAI\s*\.\s*[A-Za-z_][A-Za-z_0-9]*\b)(?=\s*\()"""
-    r"""|(?P<ai_udf>\bAI_(?:FILTER|CLASSIFY|MAP)\b)(?=\s*\()"""
+    rf"""|(?P<ai_udf>\b(?:{_AI_ALIASES})\b)(?=\s*\()"""
     r"""|\bILIKE\b|\[|\]|\{|\}|:""",
     re.DOTALL | re.IGNORECASE,
 )
@@ -66,17 +93,29 @@ def translate_sql(sql: str) -> str:
     return SQL_TOKEN.sub(replace, sql)
 
 
-def _prompt(template: str | None, *values: Any) -> str | None:
+def _prompt(
+    tag: bytes, check_image: Callable[[bytes], object], template: str | None, *values: Any
+) -> str | bytes | None:
     if template is None or any(value is None for value in values):
         return None
+    images: list[str] = []
 
     def substitute(match: re.Match[str]) -> str:
         index = int(match[1])
         if index >= len(values):
             raise SQLiteQueryError(f"PROMPT placeholder {{{index}}} has no matching argument.")
-        return str(values[index])
+        value = unpack_input(values[index], tag, check_image)
+        if isinstance(value, ImagePrompt):
+            images.extend(value.images)
+            validate_attachments(images)
+            return value.text
+        return str(value)
 
-    return re.sub(r"\{([0-9]+)\}", substitute, str(template))
+    try:
+        text = re.sub(r"\{([0-9]+)\}", substitute, str(template))
+        return pack_prompt(text, tuple(images), tag)
+    except ValueError as exc:
+        raise SQLiteQueryError(str(exc)) from None
 
 
 class _BoolOr:
@@ -195,6 +234,9 @@ def query_batches(
     """Run one read-only query and yield its columns and batches of rows."""
     stop = stop or Event()
     callback_error: Exception | None = None
+    # A row cannot impersonate a prompt produced by this SQLite connection.
+    prompt_tag = b"\x00" + token_bytes(32)
+    media_calls = 0
 
     def timed_out() -> bool:
         return deadline is not None and time.monotonic() >= deadline
@@ -219,9 +261,34 @@ def query_batches(
                 return None
             if infer is None:
                 raise SQLiteQueryError("Configure a model provider before running AI functions.")
+            if name in {"AI_FILTER", "AI_CLASSIFY", "AI_MAP"}:
+                try:
+                    arguments = (
+                        unpack_input(arguments[0], prompt_tag, check_image),
+                        *arguments[1:],
+                    )
+                except ValueError as exc:
+                    raise SQLiteQueryError(str(exc)) from None
             return infer(name, *arguments)
 
         return wrap(call)
+
+    def media_function(operator: str) -> Callable[..., Any]:
+        def call(*arguments: Any) -> Any:
+            nonlocal media_calls
+            if any(argument is None for argument in arguments) or should_stop():
+                return None
+            if media_calls >= 64:
+                raise SQLiteQueryError("Media SQL accepts at most 64 operations per query.")
+            media_calls += 1
+            try:
+                return run_media_operator(operator, *arguments, should_stop=should_stop)
+            except MediaOperatorError as exc:
+                raise SQLiteQueryError(str(exc)) from None
+
+        return wrap(call)
+
+    check_image = media_function("Vision input")
 
     try:
         # Only one worker operation uses the connection at a time. Batch pulls may use different threads.
@@ -242,7 +309,9 @@ def query_batches(
                 return
             connection.set_authorizer(_authorize)
             connection.set_progress_handler(should_stop, 1000)
-            connection.create_function("PROMPT", -1, wrap(_prompt), deterministic=True)
+            connection.create_function(
+                "PROMPT", -1, wrap(partial(_prompt, prompt_tag, check_image)), deterministic=True
+            )
             connection.create_function(
                 "REGEXP_CONTAINS", 2, wrap(lambda text, pattern: _match(pattern, text))
             )
@@ -256,9 +325,13 @@ def query_batches(
             )
             register_bool_aggregate("BOOL_OR", 1, _BoolOr)
             register_bool_aggregate("BOOL_AND", 1, _BoolAnd)
-            for name, arities in AI_ARITIES.items():
+            for name, arities in MODEL_ARITIES.items():
                 for arity in arities:
                     connection.create_function(name, arity, model_function(name))
+            for name, arities in MEDIA_ARITIES.items():
+                function = media_function("AI." + name.removeprefix("AI_"))
+                for arity in arities:
+                    connection.create_function(name, arity, function, deterministic=True)
             translated = translate_sql(sql)
             if explain:
                 translated = "EXPLAIN QUERY PLAN " + translated
@@ -281,7 +354,7 @@ def query_batches(
                         result_bytes += column_bytes + sum(
                             len(v.encode())
                             if isinstance(v, str)
-                            else len(v)
+                            else 4 * ((len(v) + 2) // 3) + 40
                             if isinstance(v, bytes)
                             else 8
                             for v in row

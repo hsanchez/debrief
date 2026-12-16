@@ -68,8 +68,9 @@ def test_translation_preserves_strings_comments_and_quoted_identifiers() -> None
     sql = """SELECT 'AI.IF(foo) [bar]', "AI.MAP", [a word], AI . MAP('doc','ask') -- AI.SCORE()
     FROM t"""
     assert translate_sql(sql) == sql.replace("AI . MAP", "AI_MAP")
-    with pytest.raises(SQLiteQueryError, match="AI.SCORE"):
-        list(query_batches("SELECT AI.SCORE('question')", {}))
+    for name in ("AI.SCORE", "AI.SAE_FEATURES"):
+        with pytest.raises(SQLiteQueryError, match="unavailable"):
+            list(query_batches(f"SELECT {name}('question')", {}))
     with pytest.raises(SQLiteQueryError, match="not authorized"):
         list(query_batches("ATTACH DATABASE ':memory:' AS attached", {}))
 

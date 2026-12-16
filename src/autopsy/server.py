@@ -30,6 +30,7 @@ from autopsy.importers import import_text_into_store, import_zip_bytes_into_stor
 from autopsy.inference import InferenceError, ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
+from autopsy.multimodal import encode_blob_rows
 from autopsy.query_execution import InferenceUnavailableError
 from autopsy.schemas import (
     AgentChatRequest,
@@ -129,29 +130,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    if cfg.inference_provider:
-        loopback_hosts = {"localhost", "127.0.0.1", "::1"}
-        local_bind = cfg.host in loopback_hosts
+    loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+    local_bind = cfg.host in loopback_hosts
 
+    def api_rejection(request: Request) -> Response | None:
+        origin = request.headers.get("origin")
+        fetch_site = request.headers.get("sec-fetch-site")
+        own_origin = f"{request.url.scheme}://{request.url.netloc}"
+        if (
+            fetch_site in {"cross-site", "same-site"}
+            or (origin is not None and origin != own_origin)
+            or ((origin or fetch_site) and local_bind and request.url.hostname not in loopback_hosts)
+        ):
+            return JSONResponse(
+                status_code=403, content={"detail": "Cross-origin Autopsy API request."}
+            )
+        if not local_bind or cfg.api_token:
+            supplied = request.headers.get("authorization", "")
+            if not cfg.api_token or not secrets.compare_digest(
+                supplied.encode(), f"Bearer {cfg.api_token}".encode()
+            ):
+                return JSONResponse(
+                    status_code=401, content={"detail": "Valid Autopsy API token required."}
+                )
+        return None
+
+    if cfg.inference_provider:
         @app.middleware("http")
         async def protect_provider_api(request: Request, call_next: RequestResponseEndpoint) -> Response:
             path = request.url.path
             if path == "/d" or path.startswith(("/api/", "/d/", "/d.")):
-                origin = request.headers.get("origin")
-                fetch_site = request.headers.get("sec-fetch-site")
-                own_origin = f"{request.url.scheme}://{request.url.netloc}"
-                if (
-                    fetch_site in {"cross-site", "same-site"}
-                    or (origin is not None and origin != own_origin)
-                    or ((origin or fetch_site) and local_bind and request.url.hostname not in loopback_hosts)
-                ):
-                    return JSONResponse(status_code=403, content={"detail": "Cross-origin provider API request."})
-                if not local_bind or cfg.api_token:
-                    supplied = request.headers.get("authorization", "")
-                    if not cfg.api_token or not secrets.compare_digest(
-                        supplied.encode(), f"Bearer {cfg.api_token}".encode()
-                    ):
-                        return JSONResponse(status_code=401, content={"detail": "Valid Autopsy API token required."})
+                rejection = api_rejection(request)
+                if rejection is not None:
+                    return rejection
             return await call_next(request)
 
     @app.exception_handler(InferenceUnavailableError)
@@ -289,9 +300,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/d/{dataset}/sql")
     @app.get("/d/{dataset}/sql.{fmt}")
-    async def sql_get_view(dataset: str, sql: str, fmt: str = "json", dry_run: bool = False) -> Response:
+    async def sql_get_view(
+        dataset: str, sql: str, request: Request, fmt: str = "json", dry_run: bool = False
+    ) -> Response:
+        ai_sql = is_ai_sql(sql)
+        if ai_sql and not cfg.inference_provider:
+            rejection = api_rejection(request)
+            if rejection is not None:
+                return rejection
         ds = registry.get_dataset(dataset)
-        if cfg.inference_provider or is_ai_sql(sql):
+        if cfg.inference_provider or ai_sql:
             tables = await asyncio.to_thread(inference.query_tables, ds, sql)
             if dry_run:
                 explain = inference.explain(sql, tables)
@@ -305,6 +323,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task_kind="sql",
             ):
                 rows.extend(batch)
+            if fmt in {"json", "jsonl", "csv"}:
+                rows = encode_blob_rows(rows)
             return _serialize_rows(rows, fmt, {
                 "engine": "sqlite", "columns": metrics.get("columns", list(rows[0]) if rows else []),
                 "metrics": metrics, "rows": rows,
@@ -317,8 +337,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _serialize_rows(rows, fmt, {"engine": "datafusion", "columns": cols, "rows": rows})
 
     @app.post("/api/v1/datasets/{dataset}/sql")
-    async def sql_post_view(dataset: str, body: SqlRequest) -> Response:
-        return await sql_get_view(dataset=dataset, sql=body.sql, fmt="json", dry_run=body.dry_run)
+    async def sql_post_view(dataset: str, body: SqlRequest, request: Request) -> Response:
+        return await sql_get_view(
+            dataset=dataset, sql=body.sql, request=request, fmt="json", dry_run=body.dry_run
+        )
 
     @app.post("/api/v1/datasets/{dataset}/classify")
     async def classify(dataset: str, body: ClassificationRequest) -> dict[str, Any]:
