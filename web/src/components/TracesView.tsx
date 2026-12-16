@@ -14,6 +14,8 @@ const REVIEW_LABELS: Record<string, string> = {
 export function TracesView({
   dataset,
   data,
+  loadFailed,
+  onRetry,
   outcome,
   setOutcome,
   axialCode,
@@ -34,6 +36,8 @@ export function TracesView({
 }: {
   dataset: string;
   data: TraceListResponse | null;
+  loadFailed: boolean;
+  onRetry: () => void;
   outcome: string;
   setOutcome: (v: string) => void;
   axialCode: string;
@@ -52,7 +56,14 @@ export function TracesView({
   onOpenTrace: (id: string, focusTurn?: number) => void;
   onStartCompare: (left: string, right: string) => void;
 }) {
-  if (!data) return <p className="muted">Loading traces…</p>;
+  const loadError = loadFailed ? (
+    <div className="callout" role="alert" style={{ marginBottom: 12 }}>
+      Could not load traces.{" "}
+      <button className="btn btn-sm" onClick={onRetry}>Retry</button>
+    </div>
+  ) : null;
+
+  if (!data) return loadError ?? <p className="muted">Loading traces…</p>;
 
   const qs = new URLSearchParams();
   if (outcome !== "all") qs.set("outcome", outcome);
@@ -66,6 +77,7 @@ export function TracesView({
 
   return (
     <div>
+      {loadError}
       {/* Clear review progress strip */}
       <div
         className="mono muted"

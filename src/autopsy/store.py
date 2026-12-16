@@ -388,19 +388,6 @@ class DatasetStore:
                 oc_expl = code_row.get("explanation") or ""
 
             t_axials = axial_by_trace.get(tid, [])
-            try:
-                timeline = json.loads(t.get("span_timeline_json") or "[]")
-            except Exception:
-                timeline = []
-
-            # Overlay open-code evidence turn onto sparkline segments
-            ev_turns = {a["evidence_turn"] for a in t_axials if a.get("evidence_turn")}
-            if ev_turn:
-                ev_turns.add(ev_turn)
-            for seg in timeline:
-                if seg.get("turn") in ev_turns:
-                    seg["kind"] = "evidence"
-
             rev = reviews_by_trace.get(tid) or {}
             human_views = int(rev.get("human_views") or 0)
             ai_passes = ai_review_counts.get(tid, 0)
@@ -451,8 +438,8 @@ class DatasetStore:
                     "tool_call_count": t.get("tool_call_count", 0),
                     "tool_error_count": t.get("tool_error_count", 0),
                     "summary": raw_summary,
-                    "metadata": json.loads(t.get("metadata_json") or "{}"),
-                    "span_timeline": timeline,
+                    "metadata": t.get("metadata_json") or "{}",
+                    "span_timeline": t.get("span_timeline_json") or "[]",
                     "open_code_state": oc_state,
                     "open_code": oc_val,
                     "open_code_pass": oc_pass,
@@ -514,13 +501,34 @@ class DatasetStore:
                     continue
             filtered.append(row)
 
-        # Sort
+        def decode_row_details(row: dict[str, Any]) -> None:
+            row["metadata"] = json.loads(row["metadata"])
+            try:
+                timeline = json.loads(row["span_timeline"])
+            except (TypeError, ValueError):
+                timeline = []
+            # Evidence turns are overlaid only on the returned sparklines.
+            evidence_turns = {code["evidence_turn"] for code in row["axial_codes"] if code.get("evidence_turn")}
+            if row["evidence_turn"]:
+                evidence_turns.add(row["evidence_turn"])
+            for segment in timeline:
+                if segment.get("turn") in evidence_turns:
+                    segment["kind"] = "evidence"
+            row["span_timeline"] = timeline
+
         reverse = sort.endswith("_desc")
         sort_key = sort.removesuffix("_desc").removesuffix("_asc")
+        sort_needs_details = sort_key in {"metadata", "span_timeline"}
+        if sort_needs_details:
+            for row in filtered:
+                decode_row_details(row)
         filtered.sort(key=lambda r: (r.get(sort_key) is None, r.get(sort_key) or ""), reverse=reverse)
 
         total = len(filtered)
         page = filtered[offset : offset + limit]
+        if not sort_needs_details:
+            for row in page:
+                decode_row_details(row)
 
         return {
             "dataset": self.slug,

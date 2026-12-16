@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Coordinator, RestConnector } from "@uwdata/mosaic-core";
-import { astToDOM, parseSpec, type Spec } from "@uwdata/mosaic-spec";
-import { createAPIContext } from "@uwdata/vgplot";
+import type { Coordinator } from "@uwdata/mosaic-core";
+import type { Spec } from "@uwdata/mosaic-spec";
 
 /** Normalize bar chart specs so numeric-looking categorical labels use explicit band scales (suppressing Observable Plot's ⚠️ warning), stack consistently, and include a color legend when fill maps to a data field. */
 function normalizeSpec(raw: Record<string, unknown>): Record<string, unknown> {
@@ -68,6 +67,7 @@ export function MosaicChart({
 
   useEffect(() => {
     let cancelled = false;
+    let coordinator: Coordinator | undefined;
     const el = hostRef.current;
     if (!el) return;
 
@@ -79,7 +79,10 @@ export function MosaicChart({
 
     const run = async () => {
       try {
-        const coordinator = new Coordinator(
+        const { Coordinator, RestConnector, astToDOM, parseSpec, createAPIContext } = await import("./mosaicRuntime");
+        if (cancelled) return;
+
+        coordinator = new Coordinator(
           new RestConnector({
             uri: `/api/v1/datasets/${dataset}/mosaic`,
             method: "POST",
@@ -118,6 +121,7 @@ export function MosaicChart({
         }
         setLoading(false);
       } catch (err) {
+        coordinator?.clear();
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
           setLoading(false);
@@ -128,6 +132,7 @@ export function MosaicChart({
     void run();
     return () => {
       cancelled = true;
+      coordinator?.clear();
     };
   }, [dataset, JSON.stringify(spec), resetKey]);
 

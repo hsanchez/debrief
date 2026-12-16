@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { AxialCodesView } from "./components/AxialCodesView";
 import { CompareView } from "./components/CompareView";
@@ -6,7 +6,7 @@ import { DashboardView, type DraftChart, type SqlProgressEvent } from "./compone
 import { TraceReaderView } from "./components/TraceReaderView";
 import { TracesView } from "./components/TracesView";
 import { UploadModal } from "./components/UploadModal";
-import type { OpenCodeHit, OpenCodeSummary, TraceListResponse } from "./types";
+import type { OpenCodeHit, OpenCodeSummary } from "./types";
 
 type Tab = "traces" | "axial-codes" | "dashboard";
 
@@ -24,6 +24,48 @@ function codeHits(oc: OpenCodeSummary): OpenCodeHit[] {
     }));
   }
   return [{ trace_id: oc.sample_trace_id, turn: oc.sample_turn }];
+}
+
+function useDatasetRequest<T>(
+  dataset: string,
+  resource: string,
+  refresh: number,
+  load: (signal: AbortSignal) => Promise<T>,
+) {
+  const [retryCount, setRetryCount] = useState(0);
+  const [result, setResult] = useState<{
+    dataset: string;
+    data: T | null;
+    status: "loading" | "ready" | "failed";
+  } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const reportStatus = (status: "loading" | "failed") => {
+      setResult((previous) => ({
+        dataset,
+        data: previous?.dataset === dataset ? previous.data : null,
+        status,
+      }));
+    };
+    reportStatus("loading");
+    void load(controller.signal).then(
+      (data) => {
+        if (!controller.signal.aborted) setResult({ dataset, data, status: "ready" });
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted) return;
+        console.error("Autopsy dataset request failed", { dataset, resource, error });
+        reportStatus("failed");
+      },
+    );
+    return () => controller.abort();
+  }, [dataset, resource, refresh, retryCount, load]);
+
+  return {
+    result: result?.dataset === dataset ? result : null,
+    retry: () => setRetryCount((count) => count + 1),
+  };
 }
 
 export default function App() {
@@ -44,8 +86,6 @@ export default function App() {
   const [selectedRows, setSelectedRows] = useState<string[]>([]);
 
   // Data
-  const [traceData, setTraceData] = useState<TraceListResponse | null>(null);
-  const [openCodes, setOpenCodes] = useState<OpenCodeSummary[]>([]);
   const [liveDrawerOpen, setLiveDrawerOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string>("idle");
@@ -79,28 +119,32 @@ export default function App() {
   const loadDatasets = async () => {
     const res = await api.listDatasets();
     setDatasets(res.datasets);
-    if (res.datasets.length > 0 && !res.datasets.some((d) => d.slug === dataset)) {
-      setDataset(res.datasets[0].slug);
-    }
+    setDataset((current) =>
+      res.datasets.length > 0 && !res.datasets.some((d) => d.slug === current)
+        ? res.datasets[0].slug
+        : current,
+    );
   };
 
-  const loadTraces = async () => {
-    const [tr, oc] = await Promise.all([
-      api.listTraces(dataset, { outcome, model, axial_code: axialCode, review_status: reviewStatus, q: search }),
-      api.listOpenCodes(dataset),
-    ]);
-    setTraceData(tr);
-    setOpenCodes(oc.open_codes);
-  };
+  const loadTraces = useCallback(
+    (signal: AbortSignal) => api.listTraces(
+      dataset, { outcome, model, axial_code: axialCode, review_status: reviewStatus, q: search }, signal,
+    ),
+    [dataset, outcome, model, axialCode, reviewStatus, search],
+  );
+  const loadOpenCodes = useCallback((signal: AbortSignal) => api.listOpenCodes(dataset, signal), [dataset]);
+  const { result: traceRequest, retry: retryTraces } = useDatasetRequest(dataset, "traces", refreshTick, loadTraces);
+  const { result: openCodeRequest, retry: retryOpenCodes } = useDatasetRequest(
+    dataset, "open codes", refreshTick, loadOpenCodes,
+  );
+  const traceData = traceRequest?.data ?? null;
+  const openCodes = openCodeRequest?.data?.open_codes ?? [];
+  const refreshResults = useCallback(() => setRefreshTick((tick) => tick + 1), []);
 
   useEffect(() => {
     void loadDatasets();
     void api.getHealth().then(setHealth).catch(() => {});
   }, []);
-
-  useEffect(() => {
-    void loadTraces();
-  }, [dataset, outcome, model, axialCode, reviewStatus, search, refreshTick]);
 
   // Live SSE stream subscription + restore any in-flight SQL query on page load
   useEffect(() => {
@@ -173,7 +217,7 @@ export default function App() {
       } catch {
         setLiveStatus("streaming codes…");
       }
-      setRefreshTick((t) => t + 1);
+      if (ev.type === "code_batch") refreshResults();
     };
     es.addEventListener("code_batch", onProgress);
     es.addEventListener("run_progress", onProgress);
@@ -208,7 +252,7 @@ export default function App() {
       }
       setCodingBusy(false);
       setStoppingRun(false);
-      setRefreshTick((t) => t + 1);
+      refreshResults();
     });
     es.addEventListener("run_cancelled", (ev) => {
       try {
@@ -233,7 +277,7 @@ export default function App() {
       }
       setCodingBusy(false);
       setStoppingRun(false);
-      setRefreshTick((t) => t + 1);
+      refreshResults();
     });
     es.addEventListener("run_failed", (ev) => {
       try {
@@ -253,16 +297,16 @@ export default function App() {
       }
       setCodingBusy(false);
       setStoppingRun(false);
-      setRefreshTick((t) => t + 1);
+      refreshResults();
     });
-    es.addEventListener("axial_applied", () => setRefreshTick((t) => t + 1));
+    es.addEventListener("axial_applied", () => refreshResults());
     es.addEventListener("codes_reviewed", () => {
-      setRefreshTick((t) => t + 1);
+      refreshResults();
       setReviewTick((t) => t + 1);
     });
-    es.addEventListener("traces_imported", () => setRefreshTick((t) => t + 1));
-    es.addEventListener("chart_pinned", () => setRefreshTick((t) => t + 1));
-    es.addEventListener("chart_unpinned", () => setRefreshTick((t) => t + 1));
+    es.addEventListener("traces_imported", () => refreshResults());
+    es.addEventListener("chart_pinned", () => refreshResults());
+    es.addEventListener("chart_unpinned", () => refreshResults());
     es.addEventListener("sql_progress", (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as SqlProgressEvent;
@@ -316,7 +360,7 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, [dataset]);
+  }, [dataset, refreshResults]);
 
   // Poll fallback while an open-coding run is active so progress never stalls on tab switches/reconnects
   useEffect(() => {
@@ -333,20 +377,20 @@ export default function App() {
             }));
           } else {
             setCodingBusy(false);
-            setRefreshTick((t) => t + 1);
+            refreshResults();
           }
         })
         .catch(() => {});
     }, 2000);
     return () => window.clearInterval(poll);
-  }, [dataset, activeRun?.status]);
+  }, [dataset, activeRun?.status, refreshResults]);
 
   const handleLoadWildClaw = async () => {
     setLiveStatus("downloading WildClawBench from Hugging Face…");
     await api.importWildClaw(dataset);
     await loadDatasets();
     setLiveStatus("loaded WildClawBench");
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
   const handleStartCoding = async () => {
@@ -379,23 +423,23 @@ export default function App() {
   const handleBulkAccept = async (traceIds: string[]) => {
     await api.reviewOpenCodes(dataset, { trace_ids: traceIds, status: "accepted" });
     setSelectedRows([]);
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
   const handleBulkDismiss = async (traceIds: string[]) => {
     await api.reviewOpenCodes(dataset, { trace_ids: traceIds, status: "dismissed" });
     setSelectedRows([]);
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
   const handleAcceptOpenCodeGroup = async (rawCode: string) => {
     await api.reviewOpenCodes(dataset, { raw_code: rawCode, status: "accepted" });
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
   const handleDismissOpenCodeGroup = async (rawCode: string) => {
     await api.reviewOpenCodes(dataset, { raw_code: rawCode, status: "dismissed" });
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
   const handleClearOpenCodes = async (onlyAiDrafts: boolean) => {
@@ -409,12 +453,11 @@ export default function App() {
         ? `rejected ${res.cleared} AI draft codes`
         : `cleared ${res.cleared} open codes`,
     );
-    setRefreshTick((t) => t + 1);
+    refreshResults();
   };
 
-  const totalTraces = traceData?.dataset === dataset
-    ? traceData.total_dataset_traces
-    : datasets.find((entry) => entry.slug === dataset)?.trace_count;
+  const totalTraces = traceData?.total_dataset_traces
+    ?? datasets.find((entry) => entry.slug === dataset)?.trace_count;
 
   const activeUrl = comparePair
     ? `/d/${dataset}/compare/${comparePair[0]}/${comparePair[1]}`
@@ -438,6 +481,8 @@ export default function App() {
             setDataset(e.target.value);
             setOpenTraceId(null);
             setComparePair(null);
+            setCodeWalk(null);
+            setSelectedRows([]);
           }}
         >
           {datasets.length === 0 && <option value="tau2bench">tau2bench</option>}
@@ -492,7 +537,7 @@ export default function App() {
           className={`btn btn-sm ${liveDrawerOpen ? "btn-primary" : "btn-ghost"}`}
           onClick={() => setLiveDrawerOpen(!liveDrawerOpen)}
         >
-          Open codes ({openCodes.length})
+          Open codes{openCodeRequest?.data && ` (${openCodes.length})`}
         </button>
       </header>
 
@@ -501,7 +546,7 @@ export default function App() {
           className={`tab-btn ${tab === "traces" && !openTraceId && !comparePair ? "active" : ""}`}
           onClick={() => { setTab("traces"); setOpenTraceId(null); setComparePair(null); }}
         >
-          Traces ({traceData?.total_dataset_traces ?? 0})
+          Traces ({totalTraces ?? 0})
         </button>
         <button
           className={`tab-btn ${tab === "axial-codes" && !openTraceId && !comparePair ? "active" : ""}`}
@@ -699,7 +744,7 @@ export default function App() {
                 setOpenTraceId(hit.trace_id);
                 setFocusTurn(hit.turn ?? null);
               }}
-              onBack={() => { setOpenTraceId(null); setCodeWalk(null); void loadTraces(); }}
+              onBack={() => { setOpenTraceId(null); setCodeWalk(null); refreshResults(); }}
               onOpenTrace={(id, t) => { setOpenTraceId(id); setFocusTurn(t ?? null); setCodeWalk(null); }}
               onStartCompare={(l, r) => { setComparePair([l, r]); setOpenTraceId(null); }}
             />
@@ -707,6 +752,8 @@ export default function App() {
             <TracesView
               dataset={dataset}
               data={traceData}
+              loadFailed={traceRequest?.status === "failed"}
+              onRetry={retryTraces}
               outcome={outcome}
               setOutcome={setOutcome}
               axialCode={axialCode}
@@ -791,11 +838,21 @@ export default function App() {
                 </button>
               </div>
             )}
-            {openCodes.length === 0 ? (
+            {openCodeRequest?.status === "failed" && (
+              <div className="callout" role="alert" style={{ marginBottom: 10 }}>
+                Could not load open codes.{" "}
+                <button className="btn btn-sm" onClick={retryOpenCodes}>Retry</button>
+              </div>
+            )}
+            {(!openCodeRequest || openCodeRequest.status === "loading") && !openCodeRequest?.data && (
+              <p className="muted" style={{ fontSize: 12.5 }}>Loading open codes…</p>
+            )}
+            {openCodeRequest?.status === "ready" && openCodes.length === 0 && (
               <p className="muted" style={{ fontSize: 12.5 }}>
                 No open codes yet. Click "Run Open Coding" to analyze traces.
               </p>
-            ) : (
+            )}
+            {openCodes.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {openCodes.map((oc) => (
                     <div
@@ -907,9 +964,11 @@ export default function App() {
             setDataset(slug);
             setOpenTraceId(null);
             setComparePair(null);
+            setCodeWalk(null);
+            setSelectedRows([]);
             setTab("traces");
             void loadDatasets();
-            void loadTraces();
+            refreshResults();
           }}
         />
       )}

@@ -72,12 +72,31 @@ def _build_saturation_arrow(store: DatasetStore) -> pa.Table:
 class MosaicDuckDBPool:
     """Executes Mosaic RestConnector SQL queries over live LanceDB Arrow tables using DuckDB."""
 
+    def __init__(self) -> None:
+        self._analysis_cache: tuple[DatasetStore, tuple[int, ...], pa.Table] | None = None
+
+    def _trace_analysis(self, store: DatasetStore, versions: tuple[int, ...]) -> pa.Table:
+        if self._analysis_cache is not None:
+            cached_store, cached_versions, cached_table = self._analysis_cache
+            if cached_store is store and cached_versions == versions:
+                return cached_table
+        table = _build_trace_analysis_arrow(store)
+        self._analysis_cache = (store, versions, table)
+        return table
+
     def execute(self, store: DatasetStore, *, query_type: str, sql: str) -> bytes | None:
         con = duckdb.connect(":memory:")
         try:
+            versions: list[int] | None = [] if "://" not in store.uri else None
             for name in TABLE_SCHEMAS:
-                con.register(name, store.read_arrow(name))
-            con.register("trace_analysis", _build_trace_analysis_arrow(store))
+                table = store.table(name)
+                if versions is not None:
+                    versions.append(table.version)
+                con.register(name, table.to_arrow())
+            analysis = (
+                _build_trace_analysis_arrow(store) if versions is None else self._trace_analysis(store, tuple(versions))
+            )
+            con.register("trace_analysis", analysis)
             con.register("saturation_curve", _build_saturation_arrow(store))
 
             if query_type == "exec":

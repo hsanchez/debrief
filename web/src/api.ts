@@ -71,6 +71,7 @@ export const api = {
       review_status?: string;
       q?: string;
     },
+    signal?: AbortSignal,
   ) => {
     const sp = new URLSearchParams();
     if (params.outcome && params.outcome !== "all") sp.set("outcome", params.outcome);
@@ -80,7 +81,7 @@ export const api = {
     if (params.review_status && params.review_status !== "all") sp.set("review_status", params.review_status);
     if (params.q?.trim()) sp.set("q", params.q.trim());
     const qs = sp.toString();
-    return req<TraceListResponse>(`/d/${dataset}/traces.json${qs ? `?${qs}` : ""}`);
+    return req<TraceListResponse>(`/d/${dataset}/traces.json${qs ? `?${qs}` : ""}`, { signal });
   },
 
   recordTraceView: (dataset: string, traceId: string) =>
@@ -164,8 +165,8 @@ export const api = {
       method: "POST",
     }),
 
-  listOpenCodes: (dataset: string) =>
-    req<{ open_codes: OpenCodeSummary[] }>(`/d/${dataset}/open-codes.json`),
+  listOpenCodes: (dataset: string, signal?: AbortSignal) =>
+    req<{ open_codes: OpenCodeSummary[] }>(`/d/${dataset}/open-codes.json`, { signal }),
 
   clearOpenCodes: (dataset: string, onlyAiDrafts = false) =>
     req<{ cleared: number; only_ai_drafts: boolean }>(

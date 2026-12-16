@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pytest
 
 from autopsy.agent import propose_axial_codes_with_agent
@@ -12,6 +13,7 @@ from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
+from autopsy.mosaic import MosaicDuckDBPool
 from autopsy.query_execution import (
     InferenceUnavailableError,
     normalize_axial_apply_row,
@@ -31,6 +33,10 @@ async def test_store_crud_and_datafusion_sql(tmp_path: Path) -> None:
     uncoded = store.query_traces(open_code_state="uncoded")
     assert uncoded["total_count"] == 12
     assert uncoded["rows"][0]["open_code_state"] == "uncoded"
+    page = store.query_traces(open_code_state="uncoded", offset=1, limit=1)
+    assert page["rows"] == uncoded["rows"][1:2]
+    assert page["filters"] == uncoded["filters"]
+    assert page["total_count"] == uncoded["total_count"]
 
     no_issue = store.query_traces(open_code_state="no_issue")
     assert no_issue["total_count"] >= 10
@@ -50,6 +56,29 @@ async def test_store_crud_and_datafusion_sql(tmp_path: Path) -> None:
     assert store.list_annotations(trace_id=tid)[0]["note_text"] == "Updated note"
     assert await store.delete_annotation(ann["annotation_id"]) is True
     assert len(store.list_annotations(trace_id=tid)) == 0
+
+
+@pytest.mark.asyncio
+async def test_mosaic_analysis_tracks_review_changes(tmp_path: Path) -> None:
+    store = DatasetStore("chart-cache", str(tmp_path / "chart-cache"))
+    await seed_demo_dataset(store)
+    trace_id = store.query_traces(open_code_state="uncoded", limit=1)["rows"][0]["trace_id"]
+    pool = MosaicDuckDBPool()
+
+    def review_status() -> str:
+        result = pool.execute(
+            store, query_type="arrow",
+            sql=f"SELECT DISTINCT review_status FROM trace_analysis WHERE trace_id = '{trace_id}'",
+        )
+        assert result is not None
+        with pa_ipc.open_stream(result) as reader:
+            return reader.read_all()["review_status"][0].as_py()
+
+    assert review_status() == "uncoded"
+    annotation = await store.add_annotation({"trace_id": trace_id, "note_text": "Reviewed"})
+    assert review_status() == "accepted"
+    assert await store.delete_annotation(annotation["annotation_id"])
+    assert review_status() == "uncoded"
 
 
 @pytest.mark.asyncio
