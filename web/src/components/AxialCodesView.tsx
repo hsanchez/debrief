@@ -10,7 +10,7 @@ export function AxialCodesView({
   onJumpToAxialFilter,
 }: {
   dataset: string;
-  totalTraces: number;
+  totalTraces: number | undefined;
   onJumpToAxialFilter: (slug: string) => void;
 }) {
   const [items, setItems] = useState<AxialCodeItem[]>([]);
@@ -97,7 +97,18 @@ export function AxialCodesView({
     }
   };
 
+  const traceCountLoading = totalTraces === undefined;
+  const traceActionBlocker = traceCountLoading ? "Trace count is loading" : "Upload traces first";
+  const hasTraces = (totalTraces ?? 0) > 0;
+  const emptyStateMessage = traceCountLoading
+    ? "Loading traces…"
+    : "No traces yet. Upload traces to group axial codes and view breakdowns.";
+  const breakdown = charts["model-breakdown"]?.mosaic_spec;
+  const axialCounts = charts["axial-counts"];
   const activeCount = items.filter((i) => i.status === "active").length;
+  const tagActionBlocker = !hasTraces ? traceActionBlocker : (
+    activeCount === 0 ? "Group and accept at least one axial code before tagging traces" : null
+  );
   const uniqueTaggedTraces = new Set(items.filter((i) => i.status === "active").flatMap((i) => i.trace_ids)).size;
 
   return (
@@ -114,13 +125,13 @@ export function AxialCodesView({
       >
         <span className="mono muted" style={{ fontSize: 12.5 }}>
           <strong style={{ color: "var(--ink-em)" }}>{activeCount} active axial codes</strong> ·{" "}
-          {uniqueTaggedTraces} / {totalTraces} traces tagged
+          {uniqueTaggedTraces} / {totalTraces ?? "—"} traces tagged
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <button
             className={items.length === 0 ? "btn btn-sm btn-primary" : "btn btn-sm"}
-            disabled={busy}
-            title="Reads your current open codes and suggests higher-level axial failure groups"
+            disabled={busy || !hasTraces}
+            title={hasTraces ? "Reads your current open codes and suggests higher-level axial failure groups" : traceActionBlocker}
             onClick={handlePropose}
           >
             Group open codes
@@ -130,15 +141,11 @@ export function AxialCodesView({
           </button>
           <button
             className={activeCount > 0 ? "btn btn-sm btn-primary" : "btn btn-sm"}
-            disabled={busy || activeCount === 0}
-            title={
-              activeCount === 0
-                ? "Group and accept at least one axial code before tagging traces"
-                : "Analyzes every trace using the active axial code definitions below"
-            }
+            disabled={busy || tagActionBlocker !== null}
+            title={tagActionBlocker ?? "Analyzes every trace using the active axial code definitions below"}
             onClick={handleTagAll}
           >
-            Tag all {totalTraces} traces
+            {traceCountLoading ? "Tag traces" : `Tag all ${totalTraces} traces`}
           </button>
           {items.length > 0 && (
             <button
@@ -175,8 +182,12 @@ export function AxialCodesView({
           {items.length === 0 && (
             <tr>
               <td colSpan={6} className="muted" style={{ padding: "18px 14px", fontSize: 13 }}>
-                No axial codes yet. Click <strong>Group open codes</strong> to cluster your open codes into
-                candidate failure themes, accept or merge them, then tag all traces.
+                {hasTraces ? (
+                  <>
+                    No axial codes yet. Click <strong>Group open codes</strong> to cluster your open codes into
+                    candidate failure themes, accept or merge them, then tag all traces.
+                  </>
+                ) : emptyStateMessage}
               </td>
             </tr>
           )}
@@ -236,7 +247,7 @@ export function AxialCodesView({
         </tbody>
       </table>
 
-      {charts["model-breakdown"]?.mosaic_spec ? (
+      {hasTraces && breakdown && (
         <div className="filter-box">
           <div
             style={{
@@ -267,18 +278,17 @@ export function AxialCodesView({
               </span>
             </div>
           </div>
-          <MosaicChart dataset={dataset} spec={charts["model-breakdown"].mosaic_spec} />
+          <MosaicChart dataset={dataset} spec={breakdown} />
         </div>
-      ) : (
+      )}
+      {hasTraces && !breakdown && axialCounts && (
         <div className="compare-grid">
-          {charts["axial-counts"] && (
-            <div className="filter-box">
-              <h3 className="serif" style={{ margin: "0 0 10px", fontSize: 16 }}>
-                {charts["axial-counts"].title}
-              </h3>
-              <SimpleChart chart={charts["axial-counts"]} />
-            </div>
-          )}
+          <div className="filter-box">
+            <h3 className="serif" style={{ margin: "0 0 10px", fontSize: 16 }}>
+              {axialCounts.title}
+            </h3>
+            <SimpleChart chart={axialCounts} />
+          </div>
         </div>
       )}
     </div>

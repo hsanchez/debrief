@@ -412,6 +412,10 @@ export default function App() {
     setRefreshTick((t) => t + 1);
   };
 
+  const totalTraces = traceData?.dataset === dataset
+    ? traceData.total_dataset_traces
+    : datasets.find((entry) => entry.slug === dataset)?.trace_count;
+
   const activeUrl = comparePair
     ? `/d/${dataset}/compare/${comparePair[0]}/${comparePair[1]}`
     : openTraceId
@@ -446,7 +450,7 @@ export default function App() {
         <button className="btn btn-ghost btn-sm" onClick={() => setUploadOpen(true)}>
           Upload traces
         </button>
-        {traceData && traceData.total_dataset_traces === 0 && (
+        {totalTraces === 0 && (
           <button className="btn btn-sm btn-primary" onClick={() => void handleLoadWildClaw()}>
             Load WildClawBench (60 traces)
           </button>
@@ -727,8 +731,9 @@ export default function App() {
             />
           ) : tab === "axial-codes" ? (
             <AxialCodesView
+              key={dataset}
               dataset={dataset}
-              totalTraces={traceData?.total_dataset_traces ?? 0}
+              totalTraces={totalTraces}
               onJumpToAxialFilter={(slug) => {
                 setAxialCode(slug);
                 setTab("traces");
