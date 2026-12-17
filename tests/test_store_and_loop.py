@@ -9,13 +9,12 @@ import pyarrow.ipc as pa_ipc
 import pytest
 
 from autopsy.agent import propose_axial_codes_with_agent
+from autopsy.ai_sql import InferenceUnavailableError, ProviderExecutor
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
-from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
 from autopsy.query_execution import (
-    InferenceUnavailableError,
     normalize_axial_apply_row,
     normalize_divergence_row,
     normalize_open_code_row,

@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-from autopsy.media import image_data_url
+from .media import image_data_url
 
 _MAX_ATTACHMENTS = 8
 _MAX_ENCODED_BYTES = 8 * 1024 * 1024

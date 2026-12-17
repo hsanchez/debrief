@@ -3,52 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from typing import Any, Protocol
-
-import pyarrow as pa
+from typing import Any
 
 AXIAL_TRACE_GAP = "\n[... middle of trace omitted ...]\n"
-
-class InferenceUnavailableError(RuntimeError):
-    """Raised when a query needs a model backend that is unavailable."""
-
-
-@dataclass
-class ExplainSummary:
-    plan_text: str
-    estimated_rows: int
-    estimated_tokens: int
-    estimated_wall_s: float
-    estimated_usd: float
-    model: str
-    device: str
-    backend: str
-
-
-class QueryExecutor(Protocol):
-    """Operations shared by the trace analysis query backends."""
-
-    @property
-    def backend_mode(self) -> str: ...
-
-    def require_available(self) -> None: ...
-
-    def cancel(self, query_id: str) -> bool: ...
-
-    def explain(self, sql: str, tables: dict[str, pa.Table]) -> ExplainSummary: ...
-
-    def execute_stream(
-        self,
-        *,
-        query_id: str,
-        sql: str,
-        tables: dict[str, pa.Table],
-        batch_rows: int = 32,
-        task_kind: str = "open_code",
-        context: dict[str, Any] | None = None,
-    ) -> AsyncIterator[tuple[list[dict[str, Any]], dict[str, Any]]]: ...
 
 
 def parse_ai_open_code_text(text: str, default_turn: int = 0) -> tuple[str, int, str]:
@@ -237,36 +194,27 @@ def normalize_divergence_row(
     }
 
 
-def _strip_table_prefixes(row: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in row.items():
-        short = k.rsplit(".", 1)[-1] if "." in k else k
-        out[short if short not in out else k] = v
-    return out
-
-
 def normalize_batch(
-    raw_rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
     task_kind: str,
     context: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Shape workflow rows using source rows, axial codes, or trace pairs from context."""
-    cleaned = [_strip_table_prefixes(row) for row in raw_rows]
     is_review = task_kind in ("request_completion", "handoff_review")
     if is_review or task_kind in ("open_code", "axial_apply"):
         lookup = {row["trace_id"]: row for row in context.get("rows", []) if "trace_id" in row}
         if task_kind == "axial_apply":
             axial_codes = context.get("axial_codes", [])
-            return [normalize_axial_apply_row(row, axial_codes, lookup) for row in cleaned]
+            return [normalize_axial_apply_row(row, axial_codes, lookup) for row in rows]
         return [
             {"trace_id": row["trace_id"], "state": "review_unavailable"}
             if is_review and row["open_code"] is None
             else normalize_open_code_row(row, lookup)
-            for row in cleaned
+            for row in rows
         ]
     if task_kind == "divergence":
         pair_lookup = {
             (p["left"]["trace_id"], p["right"]["trace_id"]): p for p in context.get("pairs", [])
         }
-        return [normalize_divergence_row(r, pair_lookup) for r in cleaned]
-    return cleaned
+        return [normalize_divergence_row(r, pair_lookup) for r in rows]
+    return rows

@@ -16,33 +16,15 @@ from typing import Any, cast
 import pyarrow as pa
 import regex
 
-from autopsy.media import (
+from .contracts import SQLiteQueryError
+from .media import (
     MediaOperatorError,
     run_media_operator,
 )
-from autopsy.multimodal import ImagePrompt, pack_prompt, unpack_input, validate_attachments
+from .multimodal import ImagePrompt, pack_prompt, unpack_input, validate_attachments
+from .operators import OPERATORS, SQL_OPERATORS
 
-MODEL_ARITIES = {
-    "AI_FILTER": (1,),
-    "AI_CLASSIFY": (2,),
-    "AI_MAP": (2, 3),
-    "AI_EXTRACT": (2,),
-    "AI_EXTRACT_SPAN": (2,),
-}
-MEDIA_ARITIES = {
-    "AI_PARSE_DOCUMENT": (1,),
-    "AI_PDF_PAGES": (1, 2, 3, 4),
-    "AI_IMAGE": (2,),
-}
-AI_FUNCTIONS = {
-    "IF": "AI_FILTER",
-    **{
-        name.removeprefix("AI_"): name
-        for name in (*MODEL_ARITIES, *MEDIA_ARITIES)
-        if name != "AI_FILTER"
-    },
-}
-_AI_ALIASES = "|".join(sorted((*MODEL_ARITIES, *MEDIA_ARITIES), key=len, reverse=True))
+_AI_ALIASES = "|".join(sorted(SQL_OPERATORS, key=len, reverse=True))
 SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`"""
     r"""|\[\s*[\w ]+\s*\]|(?P<ai_operator>\bAI\s*\.\s*[A-Za-z_][A-Za-z_0-9]*\b)(?=\s*\()"""
@@ -56,10 +38,6 @@ MAX_SQL_INPUT_BYTES = 128 * 1024 * 1024
 MAX_SQL_VALUE_BYTES = 8 * 1024 * 1024
 MAX_SQL_RESULT_BYTES = 16 * 1024 * 1024
 MAX_SQL_RESULT_ROWS = 10_000
-
-
-class SQLiteQueryError(ValueError):
-    """SQLite could not execute the query."""
 
 
 def is_ai_sql(sql: str) -> bool:
@@ -77,9 +55,9 @@ def translate_sql(sql: str) -> str:
         token = match[0]
         if match.lastgroup == "ai_operator":
             name = token.split(".", 1)[1].strip().upper()
-            if name not in AI_FUNCTIONS:
+            if name not in OPERATORS:
                 raise SQLiteQueryError(f"AI.{name} is unavailable in the SQLite engine.")
-            return AI_FUNCTIONS[name]
+            return OPERATORS[name].alias
         if token == "{":
             object_depth += 1
             return "json_object("
@@ -255,13 +233,13 @@ def query_batches(
 
         return call
 
-    def model_function(name: str) -> Callable[..., Any]:
+    def model_function(name: str, *, accepts_images: bool) -> Callable[..., Any]:
         def call(*arguments: Any) -> Any:
             if any(argument is None for argument in arguments):
                 return None
             if infer is None:
                 raise SQLiteQueryError("Configure a model provider before running AI functions.")
-            if name in {"AI_FILTER", "AI_CLASSIFY", "AI_MAP"}:
+            if accepts_images:
                 try:
                     arguments = (
                         unpack_input(arguments[0], prompt_tag, check_image),
@@ -325,13 +303,16 @@ def query_batches(
             )
             register_bool_aggregate("BOOL_OR", 1, _BoolOr)
             register_bool_aggregate("BOOL_AND", 1, _BoolAnd)
-            for name, arities in MODEL_ARITIES.items():
-                for arity in arities:
-                    connection.create_function(name, arity, model_function(name))
-            for name, arities in MEDIA_ARITIES.items():
-                function = media_function("AI." + name.removeprefix("AI_"))
-                for arity in arities:
-                    connection.create_function(name, arity, function, deterministic=True)
+            for alias, operator in SQL_OPERATORS.items():
+                handler = operator.handler
+                is_media = isinstance(handler, str)
+                function = (
+                    media_function(handler)
+                    if is_media
+                    else model_function(alias, accepts_images=operator.accepts_images)
+                )
+                for arity in operator.arities:
+                    connection.create_function(alias, arity, function, deterministic=is_media)
             translated = translate_sql(sql)
             if explain:
                 translated = "EXPLAIN QUERY PLAN " + translated
@@ -376,3 +357,11 @@ def query_batches(
         if timed_out():
             raise SQLiteQueryError("SQLite query exceeded its time limit.") from None
         raise SQLiteQueryError(str(exc)) from exc
+
+
+def strip_table_prefixes(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        short = k.rsplit(".", 1)[-1] if "." in k else k
+        out[short if short not in out else k] = v
+    return out

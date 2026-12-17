@@ -13,24 +13,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from autopsy import mcp_server
+from autopsy.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
+from autopsy.ai_sql.inference import ModelProvider
+from autopsy.ai_sql.operators import Classification, Completion
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.inference import (
-    AxialDecision,
-    Classification,
-    ComparisonResult,
-    Completion,
-    HandoffReview,
-    InferenceError,
-    InvalidModelOutputError,
-    ModelProvider,
-    ProviderExecutor,
-    RequestCompletionReview,
-)
 from autopsy.loop import ErrorAnalysisLoop, EventBus
 from autopsy.server import create_app
 from autopsy.store import DatasetStore, StoreRegistry
+from autopsy.workflow_inference import (
+    AxialDecision,
+    ComparisonResult,
+    HandoffReview,
+    RequestCompletionReview,
+)
 
 
 def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None:

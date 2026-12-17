@@ -24,14 +24,19 @@ from autopsy.agent import (
     build_charts_payload,
     propose_axial_codes_with_agent,
 )
+from autopsy.ai_sql import (
+    InferenceError,
+    InferenceUnavailableError,
+    ProviderExecutor,
+    SQLiteQueryError,
+    encode_blob_rows,
+    is_ai_sql,
+)
 from autopsy.config import Settings, get_settings
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers import import_text_into_store, import_zip_bytes_into_store
-from autopsy.inference import InferenceError, ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.mosaic import MosaicDuckDBPool
-from autopsy.multimodal import encode_blob_rows
-from autopsy.query_execution import InferenceUnavailableError
 from autopsy.schemas import (
     AgentChatRequest,
     ClassificationRequest,
@@ -48,7 +53,6 @@ from autopsy.schemas import (
     UpdateAnnotationRequest,
     UpdateAxialCodeRequest,
 )
-from autopsy.sqlite_engine import SQLiteQueryError, is_ai_sql
 from autopsy.store import StoreRegistry
 
 
@@ -320,7 +324,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 query_id=f"{dataset}:sql:{secrets.token_hex(8)}",
                 sql=sql,
                 tables=tables,
-                task_kind="sql",
             ):
                 rows.extend(batch)
             if fmt in {"json", "jsonl", "csv"}:

@@ -4,15 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai_sql.inference import ModelProvider
+from autopsy.ai_sql.operators import Classification, Completion, Decision
 from autopsy.config import Settings
-from autopsy.inference import (
-    AxialDecision,
-    Classification,
-    ComparisonResult,
-    Completion,
-    Decision,
-    ModelProvider,
-)
+from autopsy.workflow_inference import AxialDecision, ComparisonResult
 
 
 @pytest.fixture

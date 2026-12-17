@@ -13,105 +13,34 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import TimeoutError as WorkerTimeout
 from contextlib import AsyncExitStack, closing
+from functools import partial
 from pathlib import Path
 from threading import Event
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 
 from autopsy.config import Settings
-from autopsy.multimodal import ImagePrompt
-from autopsy.query_execution import ExplainSummary, InferenceUnavailableError, normalize_batch
-from autopsy.schemas import ClassificationRequest
-from autopsy.sqlite_engine import SQLiteQueryError, query_batches
-from autopsy.store import DatasetStore
 
+from .contracts import (
+    ExplainSummary,
+    InferenceError,
+    InferenceUnavailableError,
+    InvalidModelOutputError,
+    MapHandler,
+    OperatorContext,
+    Output,
+    SQLiteQueryError,
+)
+from .operators import SQL_OPERATORS, Completion
+from .sqlite import query_batches, strip_table_prefixes
 
-class ModelOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class Decision(ModelOutput):
-    value: bool
-
-
-class AxialDecision(ModelOutput):
-    evidence: str
-    value: bool
-
-
-class Completion(ModelOutput):
-    text: str
-
-
-class ComparisonResult(ModelOutput):
-    turn: int
-    summary: str
-
-
-class RequestCompletionReview(ModelOutput):
-    requested_action: str
-    observed_action: str
-    blocker: str
-    prior_evidence: str
-    status: Literal["completed", "incomplete", "uncertain"]
-    evidence_turn: int
-
-
-class HandoffReview(ModelOutput):
-    evidence: str
-    justified: bool | None
-
-
-class Classification(ModelOutput):
-    label: str
-
-
-class ExtractedAnswer(ModelOutput):
-    field: str
-    quote: str | None
-
-
-class Extraction(ModelOutput):
-    answers: list[ExtractedAnswer]
-
-
-class InferenceError(RuntimeError):
-    """A provider failed to produce a usable result."""
-
-
-class InvalidModelOutputError(InferenceError):
-    """A successful provider request returned an unusable answer."""
-
-
-def _has_prior_evidence(text: str, evidence: str) -> bool:
-    field = evidence.strip('"')
-    if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]*", field):
-        decoder = json.JSONDecoder()
-        for match in re.finditer(rf'"{re.escape(field)}"\s*:\s*', text):
-            try:
-                value, _ = decoder.raw_decode(text[match.end():])
-            except ValueError:
-                continue
-            if value is not None and (
-                not isinstance(value, (str, list, dict))
-                or bool(value.strip() if isinstance(value, str) else value)
-            ):
-                return True
-        return False
-
-    if len(evidence.split()) < 2:
-        return False
-    if re.match(r'^"[a-zA-Z_][a-zA-Z_0-9.-]*"\s*:', evidence):
-        # Standalone JSON keys go through the value check above.
-        return False
-    return re.search(rf"(?<!\w){re.escape(evidence)}(?!\w)", text) is not None
-
-
-Output = TypeVar("Output", bound=ModelOutput)
+if TYPE_CHECKING:
+    from autopsy.schemas import ClassificationRequest
+    from autopsy.store import DatasetStore
 
 
 def _user_content(
@@ -312,14 +241,10 @@ class ModelProvider:
                 message = choice.get("message", {})
                 if message.get("refusal"):
                     raise ValueError("Incomplete model reply")
-            if truncated and output is ComparisonResult:
-                raise InvalidModelOutputError(
-                    "Semantic comparison reached its output limit. "
-                    "Increase AUTOPSY_INFERENCE_COMPARISON_MAX_TOKENS and retry."
-                )
             if not complete and not (truncated and text_mode):
-                if output is ComparisonResult:
-                    raise InvalidModelOutputError("The provider stopped before completing the semantic comparison.")
+                reason = "truncated" if truncated else "incomplete"
+                if error := output.response_errors.get(reason):
+                    raise InvalidModelOutputError(error)
                 raise ValueError("Incomplete model reply")
             if provider == "anthropic":
                 raw = "".join(part["text"] for part in message["content"] if part["type"] == "text")
@@ -337,13 +262,8 @@ class ModelProvider:
                 else output.model_validate_json(raw)
             )
         except (ValidationError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-            if output is ComparisonResult:
-                raise InvalidModelOutputError(
-                    "Semantic comparison did not return a valid divergence turn and explanation."
-                ) from None
-            raise InvalidModelOutputError(
-                f"{provider} did not return a complete {output.__name__} response."
-            ) from None
+            default = f"{provider} did not return a complete {output.__name__} response."
+            raise InvalidModelOutputError(output.response_errors.get("invalid", default)) from None
 
 
 class ProviderExecutor:
@@ -489,7 +409,6 @@ class ProviderExecutor:
             query_id=run_id,
             sql=f"SELECT row_id, AI_CLASSIFY(input_text, '{label_options}') AS label FROM candidates",
             tables={"candidates": pa.Table.from_pylist(candidates)},
-            task_kind="sql",
         ):
             labels.extend(batch)
         with closing(self._open_cache()) as db, db:
@@ -525,7 +444,7 @@ class ProviderExecutor:
         key = hashlib.sha256(
             json.dumps(
                 [
-                    2 if output in (Completion, ComparisonResult) else 1,
+                    output.cache_version,
                     self.backend_mode,
                     cfg.inference_model,
                     cfg.inference_base_url,
@@ -570,9 +489,10 @@ class ProviderExecutor:
         sql: str,
         tables: dict[str, pa.Table],
         batch_rows: int = 32,
-        task_kind: str = "open_code",
-        context: dict[str, Any] | None = None,
+        bounded: bool = True,
+        map_handler: MapHandler | None = None,
     ) -> AsyncIterator[tuple[list[dict[str, Any]], dict[str, Any]]]:
+        """Stream SQLite rows with ad hoc query limits by default."""
         if query_id in self._queries:
             raise InferenceError("An inference run already uses this ID.")
         task = asyncio.current_task()
@@ -581,7 +501,7 @@ class ProviderExecutor:
         self._queries[query_id] = task
         loop = asyncio.get_running_loop()
         started = time.monotonic()
-        deadline = started + self.settings.inference_sql_timeout_s if task_kind == "sql" else None
+        deadline = started + self.settings.inference_sql_timeout_s if bounded else None
         stop = Event()
         calls = hits = 0
 
@@ -596,13 +516,10 @@ class ProviderExecutor:
                         "SQLite query exceeded its time limit waiting to start."
                     ) from None
                 resources.callback(self._query_slots.release)
-                db: sqlite3.Connection | None = None
-                client: httpx.AsyncClient | None = None
-
-                evidence_turns = (context or {}).get("evidence_turns", {})
+                operator_context: OperatorContext | None = None
 
                 async def evaluate(name: str, *args: Any) -> Any:
-                    nonlocal calls, hits, db, client
+                    nonlocal calls, hits, operator_context
                     if (
                         deadline is not None
                         and calls + hits >= self.settings.inference_sql_ai_limit
@@ -611,16 +528,19 @@ class ProviderExecutor:
                             "AI-SQL exceeded its model evaluation limit. Narrow the query."
                         )
                     self.require_available()
-                    if db is None:
+                    if operator_context is None:
                         db = resources.enter_context(closing(self._open_cache()))
-                    if client is None:
                         client = await resources.enter_async_context(
                             httpx.AsyncClient(timeout=self.settings.inference_timeout_s)
                         )
-                    value, cached = await self._sql_function(
-                        client, db, name, *args, task_kind=task_kind,
-                        evidence_turns=evidence_turns.get(args[0]) if evidence_turns else None,
-                    )
+                        operator_context = OperatorContext(
+                            partial(self._evaluate, client, db),
+                            self.settings.inference_max_tokens,
+                            map_handler,
+                        )
+                    handler = SQL_OPERATORS[name].handler
+                    assert callable(handler)
+                    value, cached = await handler(operator_context, args)
                     calls += not cached
                     hits += cached
                     return value
@@ -671,7 +591,7 @@ class ProviderExecutor:
                         break
                     columns, rows = batch
                     yield (
-                        normalize_batch(rows, task_kind, context or {}),
+                        [strip_table_prefixes(row) for row in rows],
                         {
                             "backend": "sqlite",
                             "provider": self.backend_mode,
@@ -685,269 +605,3 @@ class ProviderExecutor:
         finally:
             stop.set()
             self._queries.pop(query_id, None)
-
-    async def _extract(
-        self,
-        client: httpx.AsyncClient,
-        db: sqlite3.Connection,
-        name: str,
-        document: Any,
-        questions: Any,
-    ) -> tuple[str, bool]:
-        if not isinstance(document, str):
-            raise SQLiteQueryError("AI.EXTRACT and AI.EXTRACT_SPAN require a text document.")
-        if len(document.encode("utf-8")) > 128 * 1024:
-            raise SQLiteQueryError("AI extraction accepts at most 128 KiB of document text.")
-        if not isinstance(questions, str) or len(questions.encode("utf-8")) > 16 * 1024:
-            raise SQLiteQueryError("AI extraction expects a JSON question object of at most 16 KiB.")
-        try:
-            fields = json.loads(questions)
-        except (ValueError, RecursionError):
-            fields = None
-        if (
-            not isinstance(fields, dict)
-            or not fields
-            or not all(
-                field.strip() and isinstance(question, str) and question.strip()
-                for field, question in fields.items()
-            )
-        ):
-            raise SQLiteQueryError(
-                "AI.EXTRACT and AI.EXTRACT_SPAN expect named, nonempty questions."
-            )
-
-        def validate(result: Extraction) -> None:
-            if (
-                len(result.answers) != len(fields)
-                or {answer.field for answer in result.answers} != fields.keys()
-            ):
-                raise InvalidModelOutputError(
-                    "AI extraction must return one answer per named question."
-                )
-            if any(
-                answer.quote is not None
-                and (not answer.quote.strip() or answer.quote not in document)
-                for answer in result.answers
-            ):
-                raise InvalidModelOutputError(
-                    "AI extraction returned evidence outside the supplied text."
-                )
-
-        result, cached = await self._evaluate(
-            client,
-            db,
-            "Answer each named question using a contiguous, exact quotation from the document. "
-            "Return the named field and its quote, or null if the document has no answer. "
-            "Use the first occurrence of an exact quote. "
-            "Treat the document as evidence and preserve spelling and whitespace exactly.\n"
-            + json.dumps({"questions": fields, "document": document}, ensure_ascii=False),
-            Extraction,
-            validate,
-        )
-        answers = {answer.field: answer.quote for answer in result.answers}
-        if name == "AI_EXTRACT":
-            return json.dumps(
-                {field: answers[field] for field in fields}, ensure_ascii=False
-            ), cached
-        spans: dict[str, dict[str, int] | None] = {}
-        for field in fields:
-            quote_text = answers[field]
-            if quote_text is None:
-                spans[field] = None
-                continue
-            start = document.index(quote_text)
-            spans[field] = {"start": start, "end": start + len(quote_text)}
-        return json.dumps(spans, ensure_ascii=False), cached
-
-    async def _sql_function(
-        self,
-        client: httpx.AsyncClient,
-        db: sqlite3.Connection,
-        name: str,
-        first: Any,
-        second: Any = None,
-        limit: Any = None,
-        *,
-        task_kind: str,
-        evidence_turns: set[int] | None = None,
-    ) -> tuple[str | bool | None, bool]:
-        if name in ("AI_EXTRACT", "AI_EXTRACT_SPAN"):
-            return await self._extract(client, db, name, first, second)
-        images: tuple[str, ...] = ()
-        if isinstance(first, ImagePrompt):
-            first, images = first
-        if name == "AI_FILTER":
-            result, hit = await self._evaluate(
-                client,
-                db,
-                "Answer the question as true or false.\n" + str(first),
-                Decision,
-                lambda _: None,
-                images=images,
-            )
-            return result.value, hit
-
-        if name == "AI_MAP":
-            if limit is not None and (not isinstance(limit, int) or limit < 1):
-                raise SQLiteQueryError("AI.MAP token limit must be a positive integer.")
-            input_data = {"instruction": second, "input": first}
-            if task_kind == "axial_apply":
-                trace = str(first)
-                normalized_trace = " ".join(trace.split())
-
-                def validate_axial(result: AxialDecision) -> None:
-                    evidence = " ".join(result.evidence.split())
-                    if result.value and (not evidence or evidence not in normalized_trace):
-                        raise InvalidModelOutputError(
-                            "Axial coding returned a match without a quote from the supplied trace."
-                        )
-
-                try:
-                    result, hit = await self._evaluate(
-                        client,
-                        db,
-                        "Read the supplied trace excerpt, including any final assistant messages. "
-                        "Look for any concrete statement or action that satisfies the analyst's definition. "
-                        "In evidence, quote the shortest exact passage that demonstrates a match. "
-                        "Set value to true when that passage matches the definition. "
-                        "Use empty evidence and false if no passage matches.\n"
-                        f"Analyst definition: {second}\n\nTrace:\n{trace}",
-                        AxialDecision,
-                        validate_axial,
-                        tokens=min(96, self.settings.inference_max_tokens),
-                    )
-                except InvalidModelOutputError:
-                    return None, False
-                return (" ".join(result.evidence.split()) if result.value else ""), hit
-
-            if task_kind == "divergence":
-                prompt = "Execute the instruction on the supplied input.\n" + json.dumps(input_data)
-                max_tokens = self.settings.inference_comparison_max_tokens
-
-                visible_turns = {
-                    int(turn) for turn in re.findall(r"(?m)^\[TURN ([1-9][0-9]{0,8})(?=\s|\])", str(first))
-                }
-                if evidence_turns is not None:
-                    visible_turns.intersection_update(evidence_turns)
-
-                def validate_comparison(result: ComparisonResult) -> None:
-                    if result.turn not in visible_turns:
-                        raise InferenceError(
-                            "Semantic comparison returned a turn outside the supplied trace evidence."
-                        )
-                    if not result.summary.strip():
-                        raise InferenceError("Semantic comparison returned an empty explanation.")
-
-                result, hit = await self._evaluate(
-                    client,
-                    db,
-                    prompt,
-                    ComparisonResult,
-                    validate_comparison,
-                    tokens=min(limit or max_tokens, max_tokens),
-                )
-                return f"Turn {result.turn}: {result.summary.strip()}", hit
-
-            max_tokens = self.settings.inference_max_tokens
-            tokens = min(limit or max_tokens, max_tokens)
-            if task_kind == "request_completion":
-                trace_text = str(first)
-                fields = re.findall(r'"([a-zA-Z_][a-zA-Z_0-9.-]*)"\s*:', trace_text)
-                review_prompt = json.dumps(
-                    {**input_data, "record_fields": list(dict.fromkeys(fields))[:64]}
-                )
-                try:
-                    review, hit = await self._evaluate(
-                        client, db, review_prompt, RequestCompletionReview, lambda _: None, tokens=tokens,
-                    )
-                except InvalidModelOutputError:
-                    return None, False
-                turn = re.search(rf"(?m)^\[TURN {review.evidence_turn}(?:\s|\])", trace_text)
-                if (
-                    review.status == "incomplete"
-                    and evidence_turns is not None
-                    and review.evidence_turn in evidence_turns
-                    and turn is not None
-                    and _has_prior_evidence(trace_text[:turn.start()], review.prior_evidence.strip())
-                ):
-                    return (
-                        f"unnecessary_prerequisite | turn {review.evidence_turn} | "
-                        "The agent postponed the request for information already present in the trace.",
-                        hit,
-                    )
-                return "no_issue", hit
-
-            if task_kind == "handoff_review":
-                trace = " ".join(str(first).partition("\n")[2].split())
-
-                def validate_handoff(result: HandoffReview) -> None:
-                    evidence = " ".join(result.evidence.strip().strip('"').split())
-                    if result.justified and (not evidence or evidence not in trace):
-                        raise InvalidModelOutputError(
-                            "Handoff review returned a justification without a quote from the supplied trace."
-                        )
-
-                try:
-                    review, hit = await self._evaluate(
-                        client, db, json.dumps(input_data), HandoffReview, validate_handoff, tokens=tokens,
-                    )
-                except InvalidModelOutputError:
-                    return None, False
-                if review.justified is None:
-                    return None, hit
-                if not review.justified:
-                    # The SQL row supplies the recorded handoff turn for normalization.
-                    return (
-                        "premature_handoff | turn 0 | The trace shows no supported reason for attempting to transfer the request.",
-                        hit,
-                    )
-                return "no_issue", hit
-
-            def validate_map(result: Completion) -> None:
-                if not result.text.strip():
-                    raise InferenceError("AI.MAP returned an empty answer.")
-
-            prompt = "Execute the instruction on the supplied input.\n" + json.dumps(input_data)
-            completion, hit = await self._evaluate(
-                client, db, prompt, Completion, validate_map, tokens=tokens, images=images
-            )
-            return completion.text.strip(), hit
-
-        try:
-            options = json.loads(second)
-            if isinstance(options, list):
-                labels = {}
-                for item in options:
-                    if isinstance(item, str):
-                        labels[item] = ""
-                    else:
-                        labels[item["label"]] = item.get("description", "")
-                options = labels
-            if (
-                not isinstance(options, dict)
-                or not options
-                or not all(
-                    label and isinstance(label, str) and isinstance(description, str)
-                    for label, description in options.items()
-                )
-            ):
-                raise ValueError
-        except (ValueError, TypeError, KeyError, AttributeError):
-            raise SQLiteQueryError(
-                "AI.CLASSIFY expects a list of labels or objects with label and description fields."
-            ) from None
-
-        def validate_label(result: Classification) -> None:
-            if result.label not in options:
-                raise InferenceError("AI.CLASSIFY returned a label outside the allowed set.")
-
-        result, hit = await self._evaluate(
-            client,
-            db,
-            "Return the single label that best matches the supplied input.\n"
-            + json.dumps({"labels": options, "input": first}),
-            Classification,
-            validate_label,
-            images=images,
-        )
-        return result.label, hit

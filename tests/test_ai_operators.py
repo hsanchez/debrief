@@ -11,16 +11,12 @@ import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
+from autopsy.ai_sql import InvalidModelOutputError, ProviderExecutor
+from autopsy.ai_sql.extraction import ExtractedAnswer, Extraction
+from autopsy.ai_sql.inference import ModelProvider
+from autopsy.ai_sql.sqlite import SQLiteQueryError
 from autopsy.config import Settings
-from autopsy.inference import (
-    ExtractedAnswer,
-    Extraction,
-    InvalidModelOutputError,
-    ModelProvider,
-    ProviderExecutor,
-)
 from autopsy.server import create_app
-from autopsy.sqlite_engine import SQLiteQueryError
 
 
 async def run_sql(executor, sql, *, tables=None, query_id="check"):
@@ -30,7 +26,6 @@ async def run_sql(executor, sql, *, tables=None, query_id="check"):
         query_id=query_id,
         sql=sql,
         tables=tables or {},
-        task_kind="sql",
     ):
         rows.extend(batch)
     return rows, metrics
@@ -340,7 +335,7 @@ async def test_text_prompt_preserves_data_urls_and_rejects_unsupported_blob(
 
 
 def test_media_worker_enforces_deadline(monkeypatch) -> None:
-    from autopsy import media
+    from autopsy.ai_sql import media
 
     monkeypatch.setattr(media, "_MAX_MEDIA_SECONDS", 0)
     with pytest.raises(media.MediaOperatorError, match="processing time limit"):

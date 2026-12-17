@@ -17,13 +17,11 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
 
 from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
+from autopsy.ai_sql import ProviderExecutor, encode_blob_rows, is_ai_sql
 from autopsy.config import get_settings
 from autopsy.importers import import_path_into_store
-from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.multimodal import encode_blob_rows
 from autopsy.schemas import ClassificationRequest
-from autopsy.sqlite_engine import is_ai_sql
 from autopsy.store import StoreRegistry
 
 mcp = _MCPServer("autopsy")
@@ -272,7 +270,7 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
             last_emit = 0.0
             try:
                 async for batch, _ in _inference.execute_stream(
-                    query_id=qid, sql=sql, tables=tbls, batch_rows=64, task_kind="sql"
+                    query_id=qid, sql=sql, tables=tbls, batch_rows=64
                 ):
                     rows.extend(encode_blob_rows(batch))
                     now_m = time.monotonic()
@@ -476,7 +474,6 @@ async def ea_create_chart(
                     query_id=f"{dataset}:chart:{uuid4().hex}",
                     sql=sql,
                     tables=await asyncio.to_thread(_inference.query_tables, ds, sql),
-                    task_kind="sql",
                 ):
                     rows.extend(batch)
             else:

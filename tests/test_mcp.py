@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from autopsy import mcp_server
+from autopsy.ai_sql import ProviderExecutor
 from autopsy.config import Settings
 from autopsy.demo_data import seed_demo_dataset
-from autopsy.inference import ProviderExecutor
 from autopsy.loop import ErrorAnalysisLoop, EventBus
 from autopsy.store import StoreRegistry
 

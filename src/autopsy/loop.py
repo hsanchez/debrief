@@ -10,16 +10,24 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import closing
+from functools import partial
 from itertools import groupby
 from typing import Any
 
 import pyarrow as pa
 
+from autopsy.ai_sql import MapHandler, ProviderExecutor
+from autopsy.ai_sql.sqlite import query_batches
 from autopsy.config import Settings
 from autopsy.importers.common import render_behavior_turn
-from autopsy.query_execution import AXIAL_TRACE_GAP, ExplainSummary, QueryExecutor
-from autopsy.sqlite_engine import query_batches
+from autopsy.query_execution import AXIAL_TRACE_GAP, normalize_batch
 from autopsy.store import DatasetStore, utc_now
+from autopsy.workflow_inference import (
+    compare_traces,
+    match_axial_code,
+    review_handoff,
+    review_request_completion,
+)
 
 
 def compute_structural_divergence(left_detail: dict[str, Any], right_detail: dict[str, Any]) -> int:
@@ -305,7 +313,7 @@ class PromptCompiler:
 class ErrorAnalysisLoop:
     """Coordinates note-triggered open coding, cancellation, axial application, and divergence."""
 
-    def __init__(self, settings: Settings, executor: QueryExecutor, bus: EventBus) -> None:
+    def __init__(self, settings: Settings, executor: ProviderExecutor, bus: EventBus) -> None:
         self.settings = settings
         self.executor = executor
         self.bus = bus
@@ -428,7 +436,7 @@ class ErrorAnalysisLoop:
             target_rows = target_rows[: self.settings.auto_pilot_limit]
 
         window_tbl = store.build_trace_windows(target_rows, window_size=4, stride=4)
-        explain: ExplainSummary = self.executor.explain(compiled["compiled_sql"], {"trace_windows": window_tbl})
+        explain = self.executor.explain(compiled["compiled_sql"], {"trace_windows": window_tbl})
 
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         query_id = f"{store.slug}:{run_id}"
@@ -507,23 +515,20 @@ class ErrorAnalysisLoop:
                 table: pa.Table,
                 task_kind: str,
                 *,
-                evidence_turns: dict[str, set[int]] | None = None,
+                map_handler: MapHandler | None = None,
                 review_status: dict[str, bool] | None = None,
             ) -> None:
                 nonlocal completed, last_metrics
                 prior_metrics = last_metrics
-                async for batch_rows, metrics in self.executor.execute_stream(
+                async for rows, metrics in self.executor.execute_stream(
                     query_id=query_id,
                     sql=sql,
                     tables={table_name: table},
                     batch_rows=32,
-                    task_kind=task_kind,
-                    context={
-                        "rows": target_rows,
-                        "notes": notes,
-                        "evidence_turns": evidence_turns or {},
-                    },
+                    bounded=False,
+                    map_handler=map_handler,
                 ):
+                    batch_rows = normalize_batch(rows, task_kind, {"rows": target_rows})
                     last_metrics = {
                         **prior_metrics, **metrics, "wall_s": round(time.monotonic() - started, 3)
                     }
@@ -614,7 +619,11 @@ class ErrorAnalysisLoop:
                             "completion_traces",
                             pa.Table.from_pylist(review_rows),
                             "request_completion",
-                            evidence_turns=review_turns,
+                            map_handler=partial(
+                                review_request_completion,
+                                max_tokens=self.settings.inference_max_tokens,
+                                evidence_turns=review_turns,
+                            ),
                             review_status=reviewed_traces,
                         )
                         last_metrics["request_completion_rows"] = len(review_rows)
@@ -641,6 +650,7 @@ class ErrorAnalysisLoop:
                             "handoff_traces",
                             pa.Table.from_pylist(handoff_rows),
                             "handoff_review",
+                            map_handler=partial(review_handoff, max_tokens=self.settings.inference_max_tokens),
                             review_status=reviewed_handoffs,
                         )
                         last_metrics["handoff_review_rows"] = len(handoff_rows)
@@ -790,14 +800,15 @@ class ErrorAnalysisLoop:
             {"run_id": run_id, "run_type": "axial_apply", "total_rows": len(windows), "sql_text": sql},
         )
         try:
-            async for batch_rows, metrics in self.executor.execute_stream(
+            async for rows, metrics in self.executor.execute_stream(
                 query_id=query_id,
                 sql=sql,
                 tables={"coding_windows": window_tbl},
                 batch_rows=64,
-                task_kind="axial_apply",
-                context={"rows": windows, "axial_codes": active},
+                bounded=False,
+                map_handler=partial(match_axial_code, tokens=min(96, self.settings.inference_max_tokens)),
             ):
+                batch_rows = normalize_batch(rows, "axial_apply", {"rows": windows, "axial_codes": active})
                 last_metrics = metrics
                 completed += len(batch_rows)
                 if store.slug in self._active_state:
@@ -945,14 +956,19 @@ class ErrorAnalysisLoop:
         last_metrics: dict[str, Any] = {}
 
         if pair_table_rows:
-            async for batch_rows, metrics in self.executor.execute_stream(
+            async for rows, metrics in self.executor.execute_stream(
                 query_id=query_id,
                 sql=sql,
                 tables={"trace_pairs": pa.Table.from_pylist(pair_table_rows)},
                 batch_rows=32,
-                task_kind="divergence",
-                context={"pairs": normalization_pairs, "evidence_turns": evidence_turns},
+                bounded=False,
+                map_handler=partial(
+                    compare_traces,
+                    max_tokens=self.settings.inference_comparison_max_tokens,
+                    evidence_turns=evidence_turns,
+                ),
             ):
+                batch_rows = normalize_batch(rows, "divergence", {"pairs": normalization_pairs})
                 last_metrics = metrics
                 results.extend({**row, "run_id": run_id} for row in batch_rows)
             await store.save_comparisons(results)
