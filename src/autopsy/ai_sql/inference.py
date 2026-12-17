@@ -13,7 +13,6 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import TimeoutError as WorkerTimeout
 from contextlib import AsyncExitStack, closing
-from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -266,6 +265,18 @@ class ModelProvider:
             raise InvalidModelOutputError(output.response_errors.get("invalid", default)) from None
 
 
+async def _drain_tasks(*tasks: asyncio.Task[Any]) -> asyncio.CancelledError | None:
+    """Wait for the tasks and let the caller handle any cancellation during the wait."""
+    drain = asyncio.gather(*tasks, return_exceptions=True)
+    cancellation = None
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    return cancellation
+
+
 class ProviderExecutor:
     """Run model-backed SQL in SQLite using the existing inference providers."""
 
@@ -437,6 +448,7 @@ class ProviderExecutor:
         output: type[Output],
         validate: Callable[[Output], None],
         *,
+        reserve_evaluation: Callable[[bool], None],
         tokens: int | None = None,
         images: tuple[str, ...] = (),
     ) -> tuple[Output, bool]:
@@ -463,7 +475,9 @@ class ProviderExecutor:
         cached = db.execute(
             "SELECT result FROM inference_cache WHERE cache_key = ?", (key,)
         ).fetchone()
-        if cached:
+        # Reserve before awaiting the provider so concurrent evaluations share the cap.
+        reserve_evaluation(cached is not None)
+        if cached is not None:
             result = output.model_validate_json(cached[0])
             validate(result)
             return result, True
@@ -518,35 +532,78 @@ class ProviderExecutor:
                 resources.callback(self._query_slots.release)
                 operator_context: OperatorContext | None = None
 
-                async def evaluate(name: str, *args: Any) -> Any:
-                    nonlocal calls, hits, operator_context
-                    if (
-                        deadline is not None
-                        and calls + hits >= self.settings.inference_sql_ai_limit
-                    ):
+                def reserve_evaluation(cached: bool) -> None:
+                    nonlocal calls, hits
+                    if bounded and calls + hits >= self.settings.inference_sql_ai_limit:
                         raise SQLiteQueryError(
                             "AI-SQL exceeded its model evaluation limit. Narrow the query."
                         )
-                    self.require_available()
-                    if operator_context is None:
-                        db = resources.enter_context(closing(self._open_cache()))
-                        client = await resources.enter_async_context(
-                            httpx.AsyncClient(timeout=self.settings.inference_timeout_s)
-                        )
-                        operator_context = OperatorContext(
-                            partial(self._evaluate, client, db),
-                            self.settings.inference_max_tokens,
-                            map_handler,
-                        )
-                    handler = SQL_OPERATORS[name].handler
-                    assert callable(handler)
-                    value, cached = await handler(operator_context, args)
                     calls += not cached
                     hits += cached
+
+                async def open_operator_context() -> OperatorContext:
+                    db = resources.enter_context(closing(self._open_cache()))
+                    client = await resources.enter_async_context(
+                        httpx.AsyncClient(timeout=self.settings.inference_timeout_s)
+                    )
+                    in_flight: set[asyncio.Task[Any]] = set()
+
+                    async def cancel_evaluations() -> None:
+                        stop.set()
+                        if not in_flight:
+                            return
+                        pending = tuple(in_flight)
+                        for evaluation in pending:
+                            if not evaluation.cancelling():
+                                evaluation.cancel()
+                        cancellation = await _drain_tasks(*pending)
+                        if cancellation is not None:
+                            raise cancellation
+
+                    resources.push_async_callback(cancel_evaluations)
+
+                    async def evaluate_model(
+                        prompt: str,
+                        output: type[Output],
+                        validate: Callable[[Output], None],
+                        *,
+                        tokens: int | None = None,
+                        images: tuple[str, ...] = (),
+                    ) -> tuple[Output, bool]:
+                        if stop.is_set():
+                            raise SQLiteQueryError("SQLite query cancelled.")
+                        evaluation = asyncio.create_task(
+                            self._evaluate(
+                                client,
+                                db,
+                                prompt,
+                                output,
+                                validate,
+                                reserve_evaluation=reserve_evaluation,
+                                tokens=tokens,
+                                images=images,
+                            )
+                        )
+                        in_flight.add(evaluation)
+                        evaluation.add_done_callback(in_flight.discard)
+                        return await evaluation
+
+                    return OperatorContext(
+                        evaluate_model, self.settings.inference_max_tokens, map_handler
+                    )
+
+                async def dispatch_operator(name: str, *args: Any) -> Any:
+                    nonlocal operator_context
+                    self.require_available()
+                    if operator_context is None:
+                        operator_context = await open_operator_context()
+                    handler = SQL_OPERATORS[name].handler
+                    assert callable(handler)
+                    value, _ = await handler(operator_context, args)
                     return value
 
                 def infer(name: str, *args: Any) -> Any:
-                    future = asyncio.run_coroutine_threadsafe(evaluate(name, *args), loop)
+                    future = asyncio.run_coroutine_threadsafe(dispatch_operator(name, *args), loop)
                     while not stop.is_set():
                         try:
                             return future.result(timeout=0.05)
@@ -576,12 +633,7 @@ class ProviderExecutor:
                             batch = await asyncio.shield(pull)
                     except (asyncio.CancelledError, TimeoutError) as exc:
                         stop.set()
-                        result = asyncio.gather(pull, return_exceptions=True)
-                        while not result.done():
-                            try:
-                                await asyncio.shield(result)
-                            except asyncio.CancelledError:
-                                continue
+                        await _drain_tasks(pull)
                         if isinstance(exc, TimeoutError):
                             raise SQLiteQueryError(
                                 "SQLite query exceeded its time limit."

@@ -48,6 +48,8 @@ async def _map(context: OperatorContext, arguments: tuple[Any, ...]) -> tuple[st
     if limit is not None and (not isinstance(limit, int) or limit < 1):
         raise SQLiteQueryError("AI.MAP token limit must be a positive integer.")
     if context.map_handler is not None:
+        if images:
+            raise SQLiteQueryError("AI.MAP workflow handlers accept text input only.")
         return await context.map_handler(context.evaluate, first, second, limit)
     input_data = {"instruction": second, "input": first}
     tokens = min(limit or context.max_tokens, context.max_tokens)

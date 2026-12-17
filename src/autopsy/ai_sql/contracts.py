@@ -31,6 +31,7 @@ class Evaluate(Protocol):
     ) -> tuple[Output, bool]: ...
 
 
+# Keep the cache flag for existing handlers. Metrics come from the evaluator.
 type MapHandler = Callable[[Evaluate, Any, Any, int | None], Awaitable[tuple[str | None, bool]]]
 
 
