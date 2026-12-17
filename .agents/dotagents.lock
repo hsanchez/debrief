@@ -9,7 +9,9 @@ providers = [
     "gemini",
     "codex",
 ]
-languages = []
+languages = [
+    "python",
+]
 skills = [
     "dotagents-discovery",
     "audit",
@@ -25,7 +27,7 @@ skills = [
     "unpack",
 ]
 skillfile_sha256 = "8ec6f85572a102e0ee8be153161a0a8c2a8986c9804feabe01f8aadef430c931"
-generated_at = "2026-12-11T19:33:14.646636+00:00"
+generated_at = "2026-12-17T06:12:42.855643+00:00"
 
 [provider_autonomy]
 agy = "supervised"
