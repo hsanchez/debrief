@@ -1,9 +1,8 @@
 """Quail-style text functions compose with SQLite SQL and execution rules."""
 
-from __future__ import annotations
-
 import json
 import time
+from typing import NoReturn
 
 import pyarrow as pa
 import pytest
@@ -12,22 +11,22 @@ from autopsy.ai_sql.sqlite import SQLiteQueryError, query_batches, translate_sql
 
 
 def test_sqlite_join_filter_group_by_and_label_descriptions() -> None:
-    tables = {
-        "reviews": pa.table({"id": [1, 2, 3, 4], "body": ["good", "refund", "bad", None]}),
-        "products": pa.table(
-            {"review_id": [1, 2, 3, 4], "category": ["books", "books", "films", "books"]}
-        ),
-    }
-    calls = []
+  tables = {
+    "reviews": pa.table({"id": [1, 2, 3, 4], "body": ["good", "refund", "bad", None]}),
+    "products": pa.table(
+      {"review_id": [1, 2, 3, 4], "category": ["books", "books", "films", "books"]}
+    ),
+  }
+  calls = []
 
-    def infer(name, *args):
-        calls.append((name, *args))
-        if name == "AI_FILTER":
-            return "refund" in args[0] or "bad" in args[0]
-        assert json.loads(args[1]) == [{"label": "complaint", "description": "Negative"}]
-        return "complaint"
+  def infer(name: str, *args: str) -> bool | str:
+    calls.append((name, *args))
+    if name == "AI_FILTER":
+      return "refund" in args[0] or "bad" in args[0]
+    assert json.loads(args[1]) == [{"label": "complaint", "description": "Negative"}]
+    return "complaint"
 
-    sql = """
+  sql = """
         WITH labeled AS (
             SELECT p.category, AI.CLASSIFY(r.body, [{'label': 'complaint', 'description': 'Negative'}]) AS label
             FROM reviews r
@@ -37,57 +36,55 @@ def test_sqlite_join_filter_group_by_and_label_descriptions() -> None:
         SELECT category, COUNT(*) AS n, BOOL_OR(label = 'complaint') AS complaint
         FROM labeled GROUP BY category ORDER BY category
     """
-    assert list(query_batches(sql, tables, infer=infer, batch_size=1)) == [
-        (["category", "n", "complaint"], [{"category": "books", "n": 1, "complaint": 1}]),
-        (["category", "n", "complaint"], [{"category": "films", "n": 1, "complaint": 1}]),
-    ]
-    assert len([call for call in calls if call[0] == "AI_FILTER"]) == 3
-    assert len([call for call in calls if call[0] == "AI_CLASSIFY"]) == 2
+  assert list(query_batches(sql, tables, infer=infer, batch_size=1)) == [
+    (["category", "n", "complaint"], [{"category": "books", "n": 1, "complaint": 1}]),
+    (["category", "n", "complaint"], [{"category": "films", "n": 1, "complaint": 1}]),
+  ]
+  assert len([call for call in calls if call[0] == "AI_FILTER"]) == 3
+  assert len([call for call in calls if call[0] == "AI_CLASSIFY"]) == 2
 
 
 def test_limit_case_and_explain_do_not_run_unneeded_model_calls() -> None:
-    def infer(name, *args):
-        pytest.fail(f"Unexpected model call {name}")
+  def infer(name: str, *arguments: object) -> NoReturn:
+    pytest.fail(f"Unexpected model call {name}")
 
-    sql = "SELECT AI.MAP('doc', 'prompt', 10) AS answer FROM reviews LIMIT 0"
-    tables = {"reviews": pa.table({"id": [1]})}
-    assert list(query_batches(sql, tables, infer=infer)) == [(["answer"], [])]
-    assert list(query_batches(sql, tables, infer=infer, explain=True))[0][1]
-    assert list(
-        query_batches(
-            "SELECT CASE WHEN 0 THEN AI.MAP('doc','prompt') ELSE 'ok' END AS answer",
-            {},
-            infer=infer,
-        )
-    ) == [
-        (["answer"], [{"answer": "ok"}]),
-    ]
+  sql = "SELECT AI.MAP('doc', 'prompt', 10) AS answer FROM reviews LIMIT 0"
+  tables = {"reviews": pa.table({"id": [1]})}
+  assert list(query_batches(sql, tables, infer=infer)) == [(["answer"], [])]
+  assert list(query_batches(sql, tables, infer=infer, explain=True))[0][1]
+  assert list(
+    query_batches(
+      "SELECT CASE WHEN 0 THEN AI.MAP('doc','prompt') ELSE 'ok' END AS answer",
+      {},
+      infer=infer,
+    )
+  ) == [
+    (["answer"], [{"answer": "ok"}]),
+  ]
 
 
 def test_translation_preserves_strings_comments_and_quoted_identifiers() -> None:
-    sql = """SELECT 'AI.IF(foo) [bar]', "AI.MAP", [a word], AI . MAP('doc','ask') -- AI.SCORE()
+  sql = """SELECT 'AI.IF(foo) [bar]', "AI.MAP", [a word], AI . MAP('doc','ask') -- AI.SCORE()
     FROM t"""
-    assert translate_sql(sql) == sql.replace("AI . MAP", "AI_MAP")
-    for name in ("AI.SCORE", "AI.SAE_FEATURES"):
-        with pytest.raises(SQLiteQueryError, match="unavailable"):
-            list(query_batches(f"SELECT {name}('question')", {}))
-    with pytest.raises(SQLiteQueryError, match="not authorized"):
-        list(query_batches("ATTACH DATABASE ':memory:' AS attached", {}))
+  assert translate_sql(sql) == sql.replace("AI . MAP", "AI_MAP")
+  for name in ("AI.SCORE", "AI.SAE_FEATURES"):
+    with pytest.raises(SQLiteQueryError, match="unavailable"):
+      list(query_batches(f"SELECT {name}('question')", {}))
+  with pytest.raises(SQLiteQueryError, match="not authorized"):
+    list(query_batches("ATTACH DATABASE ':memory:' AS attached", {}))
 
 
 def test_sqlite_query_deadline_and_duplicate_columns() -> None:
-    with pytest.raises(SQLiteQueryError, match="time limit"):
-        list(query_batches("SELECT 1", {}, deadline=time.monotonic() - 1))
-    with pytest.raises(SQLiteQueryError, match="must be unique"):
-        list(query_batches("SELECT 1 AS id, 2 AS id", {}))
-    assert list(query_batches("SELECT 'error' REGEXP 'error' AS matched", {}))[0][1] == [
-        {"matched": 1},
-    ]
+  with pytest.raises(SQLiteQueryError, match="time limit"):
+    list(query_batches("SELECT 1", {}, deadline=time.monotonic() - 1))
+  with pytest.raises(SQLiteQueryError, match="must be unique"):
+    list(query_batches("SELECT 1 AS id, 2 AS id", {}))
+  assert list(query_batches("SELECT 'error' REGEXP 'error' AS matched", {}))[0][1] == [
+    {"matched": 1},
+  ]
 
 
 def test_sqlite_bounds_result_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("autopsy.ai_sql.sqlite.MAX_SQL_RESULT_ROWS", 1)
-    with pytest.raises(SQLiteQueryError, match="results exceed the size limit"):
-        list(
-            query_batches("SELECT 1 AS value UNION ALL SELECT 2", {}, deadline=time.monotonic() + 3)
-        )
+  monkeypatch.setattr("autopsy.ai_sql.sqlite.MAX_SQL_RESULT_ROWS", 1)
+  with pytest.raises(SQLiteQueryError, match="results exceed the size limit"):
+    list(query_batches("SELECT 1 AS value UNION ALL SELECT 2", {}, deadline=time.monotonic() + 3))

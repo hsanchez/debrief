@@ -6,7 +6,7 @@
 
 ## Quickstart
 
-You need Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Node.js 18+. Clone the repository, install dependencies, build the web viewer, and run the demo:
+You need Python 3.12–3.14, [`uv`](https://docs.astral.sh/uv/), and Node.js 18+. Clone the repository, install dependencies, build the web viewer, and run the demo:
 
 ```bash
 git clone https://github.com/ai-evals-course/autopsy.git
@@ -18,7 +18,11 @@ uv run --no-sync autopsy demo
 
 `autopsy demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
 
-For a development install, run `./tools/install.sh`. It includes the `dev` extra and passes additional options, such as `--extra vertex`, to `uv sync`.
+Development defaults to Python 3.14 and includes the media dependencies for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes.
+
+Local dataset imports coordinate across processes with a file lock.
+
+Run one Autopsy writer process per remote dataset. CLI clients can submit concurrent uploads to that writer with `autopsy push`. Add cross-process write coordination before deploying multiple writer replicas or allowing independent `autopsy import` processes to write directly to the same remote dataset. See [ADR 001](docs/decisions/001-single-writer-remote-imports.md).
 
 ## Configure model inference
 

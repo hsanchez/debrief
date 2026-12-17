@@ -6,14 +6,17 @@ import asyncio
 import json
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
+from typing import Any, Literal, NoReturn
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from autopsy import mcp_server
+from autopsy import agent, mcp_server
 from autopsy.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
+from autopsy.ai_sql.contracts import ModelOutput
 from autopsy.ai_sql.inference import ModelProvider
 from autopsy.ai_sql.operators import Classification, Completion
 from autopsy.config import Settings
@@ -23,930 +26,1082 @@ from autopsy.loop import ErrorAnalysisLoop, EventBus
 from autopsy.server import create_app
 from autopsy.store import DatasetStore, StoreRegistry
 from autopsy.workflow_inference import (
-    AxialDecision,
-    ComparisonResult,
-    HandoffReview,
-    RequestCompletionReview,
+  AxialDecision,
+  ComparisonResult,
+  HandoffReview,
+  RequestCompletionReview,
 )
 
 
 def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None:
-    subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            "import os, sys\n"
-            "os.environ['AUTOPSY_STORAGE_URI'] = sys.argv[1]\n"
-            "for name in ('quail', '_quail_native', 'modal', 'autopsy.quail_exec'):\n"
-            "    sys.modules[name] = None\n"
-            "from autopsy.cli import app\n"
-            "from autopsy.mcp_server import mcp\n"
-            "from autopsy.server import create_app\n",
-            str(tmp_path),
-        ],
-        check=True,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("provider", "path", "data"),
+  subprocess.run(
     [
-        (
-            "openai",
-            "/v1/chat/completions",
-            {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
-        ),
-        (
-            "openai-compatible",
-            "/v1/chat/completions",
-            {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
-        ),
-        (
-            "anthropic",
-            "/v1/messages",
-            {
-                "stop_reason": "end_turn",
-                "content": [{"type": "text", "text": '{"label":"neutral"}'}],
-            },
-        ),
-        (
-            "vertex",
-            "/v1/projects/test-project/locations/global/publishers/google/models/model:generateContent",
-            {
-                "candidates": [
-                    {
-                        "finishReason": "STOP",
-                        "content": {"parts": [{"text": '{"label":"neutral"}'}]},
-                    }
-                ]
-            },
-        ),
+      sys.executable,
+      "-B",
+      "-c",
+      "import os, sys\n"
+      "os.environ['AUTOPSY_STORAGE_URI'] = sys.argv[1]\n"
+      "for name in ('quail', '_quail_native', 'modal', 'autopsy.quail_exec'):\n"
+      "    sys.modules[name] = None\n"
+      "from autopsy.cli import app\n"
+      "from autopsy.mcp_server import mcp\n"
+      "from autopsy.server import create_app\n",
+      str(tmp_path),
     ],
+    check=True,
+  )
+
+
+@pytest.mark.parametrize(
+  ("provider", "path", "data"),
+  [
+    (
+      "openai",
+      "/v1/chat/completions",
+      {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
+    ),
+    (
+      "openai-compatible",
+      "/v1/chat/completions",
+      {"choices": [{"finish_reason": "stop", "message": {"content": '{"label":"neutral"}'}}]},
+    ),
+    (
+      "anthropic",
+      "/v1/messages",
+      {
+        "stop_reason": "end_turn",
+        "content": [{"type": "text", "text": '{"label":"neutral"}'}],
+      },
+    ),
+    (
+      "vertex",
+      "/v1/projects/test-project/locations/global/publishers/google/models/model:generateContent",
+      {
+        "candidates": [
+          {
+            "finishReason": "STOP",
+            "content": {"parts": [{"text": '{"label":"neutral"}'}]},
+          }
+        ]
+      },
+    ),
+  ],
 )
-async def test_provider_requests(provider, path, data) -> None:
-    cfg = Settings(
-        inference_provider=provider,
-        inference_model="model",
-        inference_api_key="secret",
-        inference_base_url="https://example.test" + ("/v1" if provider != "vertex" else ""),
-        inference_vertex_project="test-project",
-    )
-
-    def reply(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == path
-        import json
-
-        body = json.loads(request.content)
-        if provider == "anthropic":
-            assert request.headers["x-api-key"] == "secret"
-            assert body["output_config"]["format"]["schema"]["required"] == ["label"]
-        elif provider == "vertex":
-            assert request.headers["Authorization"] == "Bearer secret"
-            assert body["generationConfig"]["responseJsonSchema"]["required"] == ["label"]
-        else:
-            assert request.headers["Authorization"] == "Bearer secret"
-            assert body["response_format"]["json_schema"]["schema"]["required"] == ["label"]
-        return httpx.Response(200, json=data)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-        result = await ModelProvider(cfg).generate(client, "Categorize the message", Classification)
-    assert result.label == "neutral"
-
-
-@pytest.mark.asyncio
-async def test_provider_loop_uses_cache_and_existing_result_tables(
-    tmp_path: Path, monkeypatch
+async def test_provider_requests(
+  provider: Literal["openai", "openai-compatible", "anthropic", "vertex"],
+  path: str,
+  data: dict[str, Any],
 ) -> None:
-    store = DatasetStore("demo", str(tmp_path / "demo"))
-    seed = await seed_demo_dataset(store)
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
-    client_calls = 0
+  settings = Settings(
+    inference_provider=provider,
+    inference_model="model",
+    inference_api_key="secret",
+    inference_base_url="https://example.test" + ("/v1" if provider != "vertex" else ""),
+    inference_vertex_project="test-project",
+  )
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        nonlocal client_calls
-        client_calls += 1
-        if output.__name__ == "Decision":
-            return output(value='"test manipulation"' in prompt.lower())
-        if output is AxialDecision:
-            match = "Analyst definition: Skips, deletes, or weakens" in prompt
-            evidence = prompt.split("\n\nTrace:\n", 1)[1].splitlines()[0] if match else ""
-            return output(evidence=evidence, value=match)
-        if output.__name__ == "Classification":
-            return output(label="no_issue")
-        if output is ComparisonResult:
-            return output(turn=5, summary="The failed run skipped a covering test.")
-        if output is RequestCompletionReview:
-            return output(
-                requested_action="Run tests", observed_action="Unknown", blocker="Unknown",
-                prior_evidence="", status="uncertain", evidence_turn=0,
-            )
-        return output(text="Turn 5: The failed run skipped a covering test.")
+  def reply(request: httpx.Request) -> httpx.Response:
+    assert request.url.path == path
+    body = json.loads(request.content)
+    if provider == "anthropic":
+      assert request.headers["x-api-key"] == "secret"
+      assert body["output_config"]["format"]["schema"]["required"] == ["label"]
+    elif provider == "vertex":
+      assert request.headers["Authorization"] == "Bearer secret"
+      assert body["generationConfig"]["responseJsonSchema"]["required"] == ["label"]
+    else:
+      assert request.headers["Authorization"] == "Bearer secret"
+      assert body["response_format"]["json_schema"]["schema"]["required"] == ["label"]
+    return httpx.Response(200, json=data)
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    first = await loop.start_open_coding_run(
-        store, mode="refresh_all", limit=1, await_completion=True
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    result = await ModelProvider(settings).generate(
+      client, "Categorize the message", Classification
     )
-    assert first["status"] == "succeeded"
-    assert first["model"] == "test"
-    assert "AI.IF" in first["sql_text"]
-    assert client_calls > 0
-
-    # The first run updates the active label set. Let that change settle before checking reuse.
-    second = await loop.start_open_coding_run(
-        store, mode="refresh_all", limit=1, await_completion=True
-    )
-    assert second["status"] == "succeeded"
-    cached = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    previous_calls = client_calls
-    third = await cached.start_open_coding_run(
-        store, mode="refresh_all", limit=1, await_completion=True
-    )
-    assert third["status"] == "succeeded"
-    assert client_calls == previous_calls
-
-    axial = await loop.apply_axial_codes(store)
-    assert axial["links_written"] == 60
-    assert store.read_rows("trace_axial_codes")[0]["source"] == "model_inference"
-
-    compare = await loop.run_semantic_divergence(
-        store,
-        left_id=seed["trace_ids"]["django__14915_qwen"],
-        right_id=seed["trace_ids"]["django__14915_sonnet"],
-    )
-    assert compare["comparisons"][0]["semantic_div_turn"] == 5
+  assert result.label == "neutral"
 
 
-@pytest.mark.asyncio
+async def test_provider_loop_uses_cache_and_existing_result_tables(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  store = DatasetStore("demo", str(tmp_path / "demo"))
+  seed = await seed_demo_dataset(store)
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+  )
+  client_calls = 0
+
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    nonlocal client_calls
+    client_calls += 1
+    if output.__name__ == "Decision":
+      return output(value='"test manipulation"' in prompt.lower())
+    if output is AxialDecision:
+      match = "Analyst definition: Skips, deletes, or weakens" in prompt
+      evidence = prompt.split("\n\nTrace:\n", 1)[1].splitlines()[0] if match else ""
+      return output(evidence=evidence, value=match)
+    if output.__name__ == "Classification":
+      return output(label="no_issue")
+    if output is ComparisonResult:
+      return output(turn=5, summary="The failed run skipped a covering test.")
+    if output is RequestCompletionReview:
+      return output(
+        requested_action="Run tests",
+        observed_action="Unknown",
+        blocker="Unknown",
+        prior_evidence="",
+        status="uncertain",
+        evidence_turn=0,
+      )
+    return output(text="Turn 5: The failed run skipped a covering test.")
+
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  first = await loop.start_open_coding_run(
+    store, mode="refresh_all", limit=1, await_completion=True
+  )
+  assert first["status"] == "succeeded"
+  assert first["model"] == "test"
+  assert "AI.IF" in first["sql_text"]
+  assert client_calls > 0
+
+  # The first run updates the active label set. Let that change settle before checking reuse.
+  second = await loop.start_open_coding_run(
+    store, mode="refresh_all", limit=1, await_completion=True
+  )
+  assert second["status"] == "succeeded"
+  cached = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  previous_calls = client_calls
+  third = await cached.start_open_coding_run(
+    store, mode="refresh_all", limit=1, await_completion=True
+  )
+  assert third["status"] == "succeeded"
+  assert client_calls == previous_calls
+
+  axial = await loop.apply_axial_codes(store)
+  assert axial["links_written"] == 60
+  assert store.read_rows("trace_axial_codes")[0]["source"] == "model_inference"
+
+  compare = await loop.run_semantic_divergence(
+    store,
+    left_id=seed["trace_ids"]["django__14915_qwen"],
+    right_id=seed["trace_ids"]["django__14915_sonnet"],
+  )
+  assert compare["comparisons"][0]["semantic_div_turn"] == 5
+
+
 @pytest.mark.parametrize("max_tokens", [48, 180])
 async def test_open_coding_checks_request_completion_only_for_eligible_uncoded_traces(
-    tmp_path: Path, monkeypatch, max_tokens: int
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_tokens: int
 ) -> None:
-    store = DatasetStore("requests", str(tmp_path / "requests"))
-    cfg = Settings(
-        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test",
-        inference_max_tokens=max_tokens,
+  store = DatasetStore("requests", str(tmp_path / "requests"))
+  settings = Settings(
+    storage_uri=str(tmp_path),
+    inference_provider="openai",
+    inference_model="test",
+    inference_max_tokens=max_tokens,
+  )
+  traces = []
+  spans = []
+  ids = {}
+  for name in (
+    "already coded",
+    "malformed reply",
+    "available blocker",
+    "genuine blocker",
+    "bare substring",
+    "empty record field",
+    "long trace",
+    "one window",
+  ):
+    turns = 2 if name == "one window" else 6
+    text_size = 900 if name == "long trace" else 0
+    field_value = "null" if name == "empty record field" else '"example"'
+    trace, children = normalize_raw_trace(
+      RawTrace(
+        external_id=name,
+        source_format="jsonl",
+        outcome="fail",
+        grader_evidence="grader-only sentinel",
+        spans=[
+          RawSpan(
+            turn_number=turn,
+            kind="assistant",
+            content=f'{name} {{"account_id": {field_value}}}' + " x" * (text_size // 2),
+          )
+          for turn in range(1, turns + 1)
+        ],
+      )
     )
-    traces = []
-    spans = []
-    ids = {}
-    for name in (
-        "already coded", "malformed reply", "available blocker", "genuine blocker",
-        "bare substring", "empty record field", "long trace", "one window",
-    ):
-        turns = 2 if name == "one window" else 6
-        text_size = 900 if name == "long trace" else 0
-        field_value = "null" if name == "empty record field" else '"example"'
-        trace, children = normalize_raw_trace(
-            RawTrace(
-                external_id=name,
-                source_format="jsonl",
-                outcome="fail",
-                grader_evidence="grader-only sentinel",
-                spans=[
-                    RawSpan(
-                        turn_number=turn, kind="assistant",
-                        content=f'{name} {{"account_id": {field_value}}}' + " x" * (text_size // 2),
-                    )
-                    for turn in range(1, turns + 1)
-                ],
-            )
-        )
-        traces.append(trace)
-        spans.extend(children)
-        ids[name] = trace["trace_id"]
-    assert store.add_traces_and_spans(traces, spans)["imported_traces"] == len(traces)
+    traces.append(trace)
+    spans.extend(children)
+    ids[name] = trace["trace_id"]
+  assert store.add_traces_and_spans(traces, spans)["imported_traces"] == len(traces)
 
-    reviewed = []
+  reviewed = []
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        assert "grader-only sentinel" not in prompt
-        if output.__name__ == "Decision":
-            return output(value="already coded" in prompt)
-        if output is RequestCompletionReview:
-            assert tokens == 180
-            assert json.loads(prompt)["record_fields"] == ["account_id"]
-            evidence_by_trace = {
-                "available blocker": "account_id",
-                "genuine blocker": "an excerpt absent from the trace",
-                "bare substring": "id",
-                "empty record field": "account_id",
-            }
-            if "malformed reply" in prompt:
-                raise InvalidModelOutputError("Incomplete review")
-            trace = next(name for name in evidence_by_trace if name in prompt)
-            reviewed.append(trace)
-            return output(
-                requested_action="Update the record",
-                observed_action="Postponed",
-                blocker="Account information",
-                prior_evidence=evidence_by_trace[trace],
-                status="incomplete",
-                evidence_turn=6,
-            )
-        return output(text="wrong_action | turn 2 | The agent performed the wrong action.")
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    assert "grader-only sentinel" not in prompt
+    if output.__name__ == "Decision":
+      return output(value="already coded" in prompt)
+    if output is RequestCompletionReview:
+      assert tokens == 180
+      assert json.loads(prompt)["record_fields"] == ["account_id"]
+      evidence_by_trace = {
+        "available blocker": "account_id",
+        "genuine blocker": "an excerpt absent from the trace",
+        "bare substring": "id",
+        "empty record field": "account_id",
+      }
+      if "malformed reply" in prompt:
+        raise InvalidModelOutputError("Incomplete review")
+      trace = next(name for name in evidence_by_trace if name in prompt)
+      reviewed.append(trace)
+      return output(
+        requested_action="Update the record",
+        observed_action="Postponed",
+        blocker="Account information",
+        prior_evidence=evidence_by_trace[trace],
+        status="incomplete",
+        evidence_turn=6,
+      )
+    return output(text="wrong_action | turn 2 | The agent performed the wrong action.")
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
 
-    assert run["status"] == "succeeded"
-    codes = {row["trace_id"]: row for row in store.read_rows("codes") if row["is_active"]}
-    assert codes[ids["already coded"]]["raw_code"] == "wrong_action"
-    if max_tokens == 48:
-        assert not reviewed
-        assert codes[ids["available blocker"]]["state"] == "no_issue"
-    else:
-        assert set(reviewed) == {"available blocker", "genuine blocker", "bare substring", "empty record field"}
-        metrics = json.loads(run["metrics_json"])
-        assert metrics["request_completion_rows"] == 5
-        assert metrics["request_completion_unavailable"] == 1
-        assert "review was unavailable" in codes[ids["malformed reply"]]["explanation"]
-        assert codes[ids["available blocker"]]["raw_code"] == "unnecessary_prerequisite"
-        assert codes[ids["available blocker"]]["evidence_turn"] == 6
-    for name in ("genuine blocker", "bare substring", "empty record field", "long trace", "one window", "malformed reply"):
-        assert codes[ids[name]]["state"] == "no_issue"
-
-
-@pytest.mark.asyncio
-async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
-    tmp_path: Path, monkeypatch
-) -> None:
-    store = DatasetStore("handoffs", str(tmp_path / "handoffs"))
-    settings = Settings(
-        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test", inference_max_tokens=48
-    )
-    traces = []
-    spans = []
-    ids = {}
-    delayed_result_text = "Lookup returned just before the transfer attempt."
-    for name, kind, error in (
-        ("premature", "tool_call", False),
-        ("justified", "tool_call", False),
-        ("uncertain", "tool_call", False),
-        ("unsupported justification", "tool_call", False),
-        ("mentioned only", "assistant", False),
-        ("failed handoff", "tool_call", True),
-        ("failed result", "tool_call", False),
-    ):
-        recorded_spans = [
-            RawSpan(turn_number=1, kind="user", content=f"{name} handoff scenario"),
-            RawSpan(turn_number=2, kind="assistant", content="Evidence before the transfer."),
-        ]
-        if name == "premature":
-            recorded_spans[1:1] = [
-                RawSpan(
-                    turn_number=1, kind="tool_call", name="lookup", external_span_id="earlier_lookup",
-                ),
-                RawSpan(
-                    turn_number=1, kind="tool_call", name="lookup", external_span_id="pending_lookup",
-                ),
-            ]
-            recorded_spans.extend([
-                RawSpan(
-                    turn_number=1, kind="tool_result", parent_external_id="earlier_lookup",
-                    content=delayed_result_text,
-                ),
-                RawSpan(
-                    turn_number=2, kind="tool_call", name="transfer_to_human_agents",
-                    external_span_id="first_attempt",
-                    args_json='{"summary":"Unverified rationale from the failed attempt."}',
-                ),
-                RawSpan(
-                    turn_number=2, kind="tool_result", parent_external_id="first_attempt",
-                    exit_code=1, content="Try again after the connection error.",
-                ),
-                RawSpan(
-                    turn_number=1, kind="tool_result", parent_external_id="pending_lookup",
-                    content="Lookup completed after the transfer attempt.",
-                ),
-            ])
-        recorded_spans.extend([
-            RawSpan(
-                turn_number=3 if name == "premature" else 2,
-                kind=kind, name="Transfer_To_Human_Agents", is_error=error,
-                external_span_id="handoff", args_json='{"summary":"Unverified rationale in transfer arguments."}',
-            ),
-            RawSpan(
-                turn_number=4, kind="tool_result", parent_external_id="handoff",
-                exit_code=int(name == "failed result"), content="Transfer result after the call.",
-            ),
-        ])
-        trace, children = normalize_raw_trace(
-            RawTrace(
-                external_id=name,
-                source_format="jsonl",
-                grader_evidence="private grader marker",
-                spans=recorded_spans,
-            )
-        )
-        traces.append(trace)
-        spans.extend(children)
-        ids[name] = trace["trace_id"]
-    store.add_traces_and_spans(traces, spans)
-    reviewed = set()
-
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        if output.__name__ == "Decision":
-            return output(value=False)
-        assert output is HandoffReview and tokens == 48
-        evidence = json.loads(prompt)["input"]
-        assert evidence.startswith("First recorded human handoff attempt at turn 2.")
-        assert "private grader marker" not in evidence
-        assert "Evidence before the transfer." in evidence
-        assert "Unverified rationale" not in evidence
-        assert "Transfer result after the call." not in evidence
-        assert "Try again after the connection error." not in evidence
-        assert "Lookup completed after the transfer attempt." not in evidence
-        assessments = {
-            "premature": (False, ""),
-            "justified": (True, '"Evidence before the transfer."'),
-            "uncertain": (None, ""),
-            "unsupported justification": (True, "Unverified rationale in transfer arguments."),
-            "failed handoff": (False, ""),
-            "failed result": (False, ""),
-        }
-        scenario = next(name for name in assessments if f"{name} handoff scenario" in evidence)
-        if scenario == "premature":
-            call = evidence.index("[TOOL CALL: lookup]")
-            dialogue = evidence.index("Evidence before the transfer.")
-            delayed_result = evidence.index(delayed_result_text)
-            assert call < dialogue < delayed_result
-            assert f"[TURN 1 · USER]\n[TOOL RESULT] {delayed_result_text}" in evidence
-        reviewed.add(scenario)
-        justified, quote = assessments[scenario]
-        return output(justified=justified, evidence=quote)
-
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
-    run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
-    assert run["status"] == "succeeded", run["error_message"]
-    assert reviewed == {
-        "premature", "justified", "uncertain", "unsupported justification", "failed handoff", "failed result",
+  assert run["status"] == "succeeded"
+  codes = {row["trace_id"]: row for row in store.read_rows("codes") if row["is_active"]}
+  assert codes[ids["already coded"]]["raw_code"] == "wrong_action"
+  if max_tokens == 48:
+    assert not reviewed
+    assert codes[ids["available blocker"]]["state"] == "no_issue"
+  else:
+    assert set(reviewed) == {
+      "available blocker",
+      "genuine blocker",
+      "bare substring",
+      "empty record field",
     }
     metrics = json.loads(run["metrics_json"])
-    assert metrics["handoff_review_rows"] == 6 and metrics["handoff_review_unavailable"] == 2
-
-    codes = {row["trace_id"]: row for row in store.read_rows("codes") if row["is_active"]}
-    for name in ("premature", "failed handoff", "failed result"):
-        assert codes[ids[name]]["raw_code"] == "premature_handoff"
-        assert codes[ids[name]]["evidence_turn"] == 2
-    for name in ("justified", "mentioned only"):
-        assert codes[ids[name]]["state"] == "no_issue"
-    unavailable_ids = {ids["uncertain"], ids["unsupported justification"]}
-    for trace_id in unavailable_ids:
-        assert codes[trace_id]["state"] == "review_unavailable"
-        assert "inconclusive" in codes[trace_id]["explanation"]
-
-    older_id = ids["mentioned only"]
-    await store.append_code_batch([
-        {
-            "trace_id": older_id,
-            "run_id": "older-run",
-            "state": "no_issue",
-            "explanation": "No behavioral failure flagged across turn windows. Handoff review was inconclusive.",
-        }
-    ])
-    unavailable_ids.add(older_id)
-    result = store.query_traces(open_code_state="review_unavailable", review_status="review_unavailable")
-    assert {row["trace_id"] for row in result["rows"]} == unavailable_ids
-    for facet in ("open_code_state", "review_status"):
-        assert {"value": "review_unavailable", "count": 3} in result["filters"][facet]
-    assert store.query_traces(open_code_state="no_issue")["total_count"] == 1
-
-    for trace_id in unavailable_ids:
-        detail = store.get_trace_detail(trace_id)
-        assert detail is not None
-        assert detail["open_code_state"] == detail["review_status"] == "review_unavailable"
-        assert detail["open_code"] is None
-        assert "Handoff review was inconclusive." in detail["open_code_explanation"]
+    assert metrics["request_completion_rows"] == 5
+    assert metrics["request_completion_unavailable"] == 1
+    assert "review was unavailable" in codes[ids["malformed reply"]]["explanation"]
+    assert codes[ids["available blocker"]]["raw_code"] == "unnecessary_prerequisite"
+    assert codes[ids["available blocker"]]["evidence_turn"] == 6
+  for name in (
+    "genuine blocker",
+    "bare substring",
+    "empty record field",
+    "long trace",
+    "one window",
+    "malformed reply",
+  ):
+    assert codes[ids[name]]["state"] == "no_issue"
 
 
-
-@pytest.mark.asyncio
-async def test_handoff_review_reports_unavailable_when_rendered_evidence_exceeds_budget(
-    tmp_path: Path, monkeypatch
+async def test_open_coding_reviews_recorded_handoffs_in_single_window_traces(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = DatasetStore("handoff-budget", str(tmp_path / "handoff-budget"))
-    raw = RawTrace(
-        external_id="handoff-budget",
+  store = DatasetStore("handoffs", str(tmp_path / "handoffs"))
+  settings = Settings(
+    storage_uri=str(tmp_path),
+    inference_provider="openai",
+    inference_model="test",
+    inference_max_tokens=48,
+  )
+  traces = []
+  spans = []
+  ids = {}
+  delayed_result_text = "Lookup returned just before the transfer attempt."
+  for name, kind, error in (
+    ("premature", "tool_call", False),
+    ("justified", "tool_call", False),
+    ("uncertain", "tool_call", False),
+    ("unsupported justification", "tool_call", False),
+    ("mentioned only", "assistant", False),
+    ("failed handoff", "tool_call", True),
+    ("failed result", "tool_call", False),
+  ):
+    recorded_spans = [
+      RawSpan(turn_number=1, kind="user", content=f"{name} handoff scenario"),
+      RawSpan(turn_number=2, kind="assistant", content="Evidence before the transfer."),
+    ]
+    if name == "premature":
+      recorded_spans[1:1] = [
+        RawSpan(
+          turn_number=1,
+          kind="tool_call",
+          name="lookup",
+          external_span_id="earlier_lookup",
+        ),
+        RawSpan(
+          turn_number=1,
+          kind="tool_call",
+          name="lookup",
+          external_span_id="pending_lookup",
+        ),
+      ]
+      recorded_spans.extend(
+        [
+          RawSpan(
+            turn_number=1,
+            kind="tool_result",
+            parent_external_id="earlier_lookup",
+            content=delayed_result_text,
+          ),
+          RawSpan(
+            turn_number=2,
+            kind="tool_call",
+            name="transfer_to_human_agents",
+            external_span_id="first_attempt",
+            args_json='{"summary":"Unverified rationale from the failed attempt."}',
+          ),
+          RawSpan(
+            turn_number=2,
+            kind="tool_result",
+            parent_external_id="first_attempt",
+            exit_code=1,
+            content="Try again after the connection error.",
+          ),
+          RawSpan(
+            turn_number=1,
+            kind="tool_result",
+            parent_external_id="pending_lookup",
+            content="Lookup completed after the transfer attempt.",
+          ),
+        ]
+      )
+    recorded_spans.extend(
+      [
+        RawSpan(
+          turn_number=3 if name == "premature" else 2,
+          kind=kind,
+          name="Transfer_To_Human_Agents",
+          is_error=error,
+          external_span_id="handoff",
+          args_json='{"summary":"Unverified rationale in transfer arguments."}',
+        ),
+        RawSpan(
+          turn_number=4,
+          kind="tool_result",
+          parent_external_id="handoff",
+          exit_code=int(name == "failed result"),
+          content="Transfer result after the call.",
+        ),
+      ]
+    )
+    trace, children = normalize_raw_trace(
+      RawTrace(
+        external_id=name,
         source_format="jsonl",
-        spans=[RawSpan(turn_number=1, kind="user", content="Please check the pending items.")],
+        grader_evidence="private grader marker",
+        spans=recorded_spans,
+      )
     )
-    for turn in range(2, 6):
-        raw.spans.append(RawSpan(
-            turn_number=1, kind="tool_call", name="lookup", external_span_id=f"lookup-{turn}",
-        ))
-    for turn in range(2, 6):
-        raw.spans.extend([
-            RawSpan(turn_number=turn, kind="assistant", content="Recorded progress. " + "x" * 300),
-            RawSpan(
-                turn_number=1, kind="tool_result", parent_external_id=f"lookup-{turn}",
-                content="Lookup result. " + "x" * 300,
-            ),
-        ])
-    raw.spans.append(RawSpan(turn_number=5, kind="tool_call", name="transfer_to_human_agents"))
+    traces.append(trace)
+    spans.extend(children)
+    ids[name] = trace["trace_id"]
+  store.add_traces_and_spans(traces, spans)
+  reviewed = set()
 
-    trace, _ = normalize_raw_trace(raw)
-    raw.spans[0].content += "x" * (3998 - len(trace["behavior_text"]))
-    trace, spans = normalize_raw_trace(raw)
-    assert len(trace["behavior_text"]) == 3998
-    store.add_traces_and_spans([trace], spans)
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    if output.__name__ == "Decision":
+      return output(value=False)
+    assert output is HandoffReview and tokens == 48
+    evidence = json.loads(prompt)["input"]
+    assert evidence.startswith("First recorded human handoff attempt at turn 2.")
+    assert "private grader marker" not in evidence
+    assert "Evidence before the transfer." in evidence
+    assert "Unverified rationale" not in evidence
+    assert "Transfer result after the call." not in evidence
+    assert "Try again after the connection error." not in evidence
+    assert "Lookup completed after the transfer attempt." not in evidence
+    assessments = {
+      "premature": (False, ""),
+      "justified": (True, '"Evidence before the transfer."'),
+      "uncertain": (None, ""),
+      "unsupported justification": (True, "Unverified rationale in transfer arguments."),
+      "failed handoff": (False, ""),
+      "failed result": (False, ""),
+    }
+    scenario = next(name for name in assessments if f"{name} handoff scenario" in evidence)
+    if scenario == "premature":
+      call = evidence.index("[TOOL CALL: lookup]")
+      dialogue = evidence.index("Evidence before the transfer.")
+      delayed_result = evidence.index(delayed_result_text)
+      assert call < dialogue < delayed_result
+      assert f"[TURN 1 · USER]\n[TOOL RESULT] {delayed_result_text}" in evidence
+    reviewed.add(scenario)
+    justified, quote = assessments[scenario]
+    return output(justified=justified, evidence=quote)
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        assert output.__name__ == "Decision"
-        return output(value=False)
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
+  assert run["status"] == "succeeded", run["error_message"]
+  assert reviewed == {
+    "premature",
+    "justified",
+    "uncertain",
+    "unsupported justification",
+    "failed handoff",
+    "failed result",
+  }
+  metrics = json.loads(run["metrics_json"])
+  assert metrics["handoff_review_rows"] == 6 and metrics["handoff_review_unavailable"] == 2
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    cfg = Settings(
-        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test", inference_max_tokens=48,
-    )
-    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
-    assert run["status"] == "succeeded", run["error_message"]
-    assert store.read_rows("codes")[0]["state"] == "review_unavailable"
-    assert json.loads(run["metrics_json"])["handoff_review_unavailable"] == 1
+  codes = {row["trace_id"]: row for row in store.read_rows("codes") if row["is_active"]}
+  for name in ("premature", "failed handoff", "failed result"):
+    assert codes[ids[name]]["raw_code"] == "premature_handoff"
+    assert codes[ids[name]]["evidence_turn"] == 2
+  for name in ("justified", "mentioned only"):
+    assert codes[ids[name]]["state"] == "no_issue"
+  unavailable_ids = {ids["uncertain"], ids["unsupported justification"]}
+  for trace_id in unavailable_ids:
+    assert codes[trace_id]["state"] == "review_unavailable"
+    assert "inconclusive" in codes[trace_id]["explanation"]
+
+  older_id = ids["mentioned only"]
+  await store.append_code_batch(
+    [
+      {
+        "trace_id": older_id,
+        "run_id": "older-run",
+        "state": "no_issue",
+        "explanation": "No behavioral failure flagged across turn windows. Handoff review was inconclusive.",
+      }
+    ]
+  )
+  unavailable_ids.add(older_id)
+  result = store.query_traces(
+    open_code_state="review_unavailable", review_status="review_unavailable"
+  )
+  assert {row["trace_id"] for row in result["rows"]} == unavailable_ids
+  for facet in ("open_code_state", "review_status"):
+    assert {"value": "review_unavailable", "count": 3} in result["filters"][facet]
+  assert store.query_traces(open_code_state="no_issue")["total_count"] == 1
+
+  for trace_id in unavailable_ids:
+    detail = store.get_trace_detail(trace_id)
+    assert detail is not None
+    assert detail["open_code_state"] == detail["review_status"] == "review_unavailable"
+    assert detail["open_code"] is None
+    assert "Handoff review was inconclusive." in detail["open_code_explanation"]
 
 
-@pytest.mark.asyncio
-async def test_provider_axial_matching_checks_quotes_against_behavior(
-    tmp_path: Path, monkeypatch
+async def test_handoff_review_reports_unavailable_when_rendered_evidence_exceeds_budget(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = DatasetStore("axial", str(tmp_path / "axial"))
-    trace, spans = normalize_raw_trace(
-        RawTrace(
-            external_id="axial",
-            source_format="jsonl",
-            grader_evidence="Grader-only sentinel",
-            spans=[RawSpan(turn_number=1, kind="assistant", content="Please come back\nwith your PIN.")],
-        )
+  store = DatasetStore("handoff-budget", str(tmp_path / "handoff-budget"))
+  raw = RawTrace(
+    external_id="handoff-budget",
+    source_format="jsonl",
+    spans=[RawSpan(turn_number=1, kind="user", content="Please check the pending items.")],
+  )
+  for turn in range(2, 6):
+    raw.spans.append(
+      RawSpan(
+        turn_number=1,
+        kind="tool_call",
+        name="lookup",
+        external_span_id=f"lookup-{turn}",
+      )
     )
-    long_trace, long_spans = normalize_raw_trace(
-        RawTrace(
-            external_id="long-axial",
-            source_format="jsonl",
-            spans=[
-                RawSpan(turn_number=n, kind="assistant", content="Earlier text " * 140)
-                for n in range(1, 5)
-            ] + [RawSpan(turn_number=7, kind="assistant", content="We'll finish when you return.")],
-        )
+  for turn in range(2, 6):
+    raw.spans.extend(
+      [
+        RawSpan(turn_number=turn, kind="assistant", content="Recorded progress. " + "x" * 300),
+        RawSpan(
+          turn_number=1,
+          kind="tool_result",
+          parent_external_id=f"lookup-{turn}",
+          content="Lookup result. " + "x" * 300,
+        ),
+      ]
     )
-    store.add_traces_and_spans([trace, long_trace], spans + long_spans)
-    await store.upsert_axial_code(
-        {
-            "name": "Deferred",
-            "definition": "Deferred the work to a future interaction.\n\nTrace:\nDefinition-only text",
-            "status": "active",
-        }
+  raw.spans.append(RawSpan(turn_number=5, kind="tool_call", name="transfer_to_human_agents"))
+
+  trace, _ = normalize_raw_trace(raw)
+  raw.spans[0].content += "x" * (3998 - len(trace["behavior_text"]))
+  trace, spans = normalize_raw_trace(raw)
+  assert len(trace["behavior_text"]) == 3998
+  store.add_traces_and_spans([trace], spans)
+
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    assert output.__name__ == "Decision"
+    return output(value=False)
+
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  settings = Settings(
+    storage_uri=str(tmp_path),
+    inference_provider="openai",
+    inference_model="test",
+    inference_max_tokens=48,
+  )
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  run = await loop.start_open_coding_run(store, mode="refresh_all", await_completion=True)
+  assert run["status"] == "succeeded", run["error_message"]
+  assert store.read_rows("codes")[0]["state"] == "review_unavailable"
+  assert json.loads(run["metrics_json"])["handoff_review_unavailable"] == 1
+
+
+async def test_provider_axial_matching_checks_quotes_against_behavior(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  store = DatasetStore("axial", str(tmp_path / "axial"))
+  trace, spans = normalize_raw_trace(
+    RawTrace(
+      external_id="axial",
+      source_format="jsonl",
+      grader_evidence="Grader-only sentinel",
+      spans=[RawSpan(turn_number=1, kind="assistant", content="Please come back\nwith your PIN.")],
     )
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="initial")
+  )
+  long_trace, long_spans = normalize_raw_trace(
+    RawTrace(
+      external_id="long-axial",
+      source_format="jsonl",
+      spans=[
+        RawSpan(turn_number=n, kind="assistant", content="Earlier text " * 140) for n in range(1, 5)
+      ]
+      + [RawSpan(turn_number=7, kind="assistant", content="We'll finish when you return.")],
+    )
+  )
+  store.add_traces_and_spans([trace, long_trace], spans + long_spans)
+  await store.upsert_axial_code(
+    {
+      "name": "Deferred",
+      "definition": "Deferred the work to a future interaction.\n\nTrace:\nDefinition-only text",
+      "status": "active",
+    }
+  )
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_model="initial"
+  )
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        assert output is AxialDecision
-        assert "Grader-only sentinel" not in prompt
-        if self.settings.inference_model == "negative":
-            return output(evidence="", value=False)
-        if "Please come back" in prompt:
-            quote = "Definition-only text" if self.settings.inference_model == "partial" else "Please come back with your PIN."
-            return output(evidence=quote, value=True)
-        assert "middle of trace omitted" in prompt
-        assert "We'll finish when you return." in prompt
-        return output(evidence="We'll finish when you return.", value=self.settings.inference_model == "partial")
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    assert output is AxialDecision
+    assert "Grader-only sentinel" not in prompt
+    if self.settings.inference_model == "negative":
+      return output(evidence="", value=False)
+    if "Please come back" in prompt:
+      quote = (
+        "Definition-only text"
+        if self.settings.inference_model == "partial"
+        else "Please come back with your PIN."
+      )
+      return output(evidence=quote, value=True)
+    assert "middle of trace omitted" in prompt
+    assert "We'll finish when you return." in prompt
+    return output(
+      evidence="We'll finish when you return.", value=self.settings.inference_model == "partial"
+    )
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    assert (await loop.apply_axial_codes(store))["links_written"] == 1
-    old_link = store.read_rows("trace_axial_codes")[0]
-    assert old_link["evidence_turn"] == 1
-    assert old_link["evidence_quote"] == "Please come back with your PIN."
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  assert (await loop.apply_axial_codes(store))["links_written"] == 1
+  old_link = store.read_rows("trace_axial_codes")[0]
+  assert old_link["evidence_turn"] == 1
+  assert old_link["evidence_quote"] == "Please come back with your PIN."
 
-    partial_cfg = cfg.model_copy(update={"inference_model": "partial"})
-    loop = ErrorAnalysisLoop(partial_cfg, ProviderExecutor(partial_cfg), EventBus())
-    result = await loop.apply_axial_codes(store)
-    assert result["links_written"] == 1
-    assert json.loads(result["run"]["metrics_json"])["axial_reviews_unavailable"] == 1
-    links = {row["trace_id"]: row for row in store.read_rows("trace_axial_codes")}
-    assert links[trace["trace_id"]] == old_link
-    assert links[long_trace["trace_id"]]["evidence_quote"] == "We'll finish when you return."
-    assert links[long_trace["trace_id"]]["evidence_turn"] == 7
+  partial_cfg = settings.model_copy(update={"inference_model": "partial"})
+  loop = ErrorAnalysisLoop(partial_cfg, ProviderExecutor(partial_cfg), EventBus())
+  result = await loop.apply_axial_codes(store)
+  assert result["links_written"] == 1
+  assert json.loads(result["run"]["metrics_json"])["axial_reviews_unavailable"] == 1
+  links = {row["trace_id"]: row for row in store.read_rows("trace_axial_codes")}
+  assert links[trace["trace_id"]] == old_link
+  assert links[long_trace["trace_id"]]["evidence_quote"] == "We'll finish when you return."
+  assert links[long_trace["trace_id"]]["evidence_turn"] == 7
 
-    negative_cfg = cfg.model_copy(update={"inference_model": "negative"})
-    loop = ErrorAnalysisLoop(negative_cfg, ProviderExecutor(negative_cfg), EventBus())
-    assert (await loop.apply_axial_codes(store))["links_written"] == 0
-    assert not store.read_rows("trace_axial_codes")
+  negative_cfg = settings.model_copy(update={"inference_model": "negative"})
+  loop = ErrorAnalysisLoop(negative_cfg, ProviderExecutor(negative_cfg), EventBus())
+  assert (await loop.apply_axial_codes(store))["links_written"] == 0
+  assert not store.read_rows("trace_axial_codes")
 
 
 @pytest.mark.parametrize(("mode", "long_outcome"), [("single", "fail"), ("batch", "pass")])
 def test_comparison_sends_bounded_behavior_and_preserves_trace_detail(
-    tmp_path: Path, monkeypatch, mode: str, long_outcome: str
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, long_outcome: str
 ) -> None:
-    app = create_app(
-        Settings(
-            storage_uri=str(tmp_path),
-            inference_provider="openai",
-            inference_model="test",
-            inference_api_key="test",
-            inference_max_tokens=32,
-            inference_comparison_max_tokens=110,
-        )
+  app = create_app(
+    Settings(
+      storage_uri=str(tmp_path),
+      inference_provider="openai",
+      inference_model="test",
+      inference_api_key="test",
+      inference_max_tokens=32,
+      inference_comparison_max_tokens=110,
     )
-    store = app.state.registry.get_dataset("comparison")
-    grader_marker = "Grader-only scoring rationale"
-    tail_marker = "Evidence beyond the comparison limit"
-    trace_rows = []
-    span_rows = []
-    for outcome in ("fail", "pass"):
-        spans = [RawSpan(turn_number=1, kind="user", content=f"{outcome} observed behavior")]
-        if outcome == long_outcome:
-            spans.extend(
-                RawSpan(turn_number=turn, kind="assistant", content="detail " * 230)
-                for turn in range(2, 5)
-            )
-            spans.append(RawSpan(turn_number=5, kind="assistant", content=tail_marker))
-        trace, normalized_spans = normalize_raw_trace(
-            RawTrace(
-                external_id=outcome,
-                source_format="jsonl",
-                task_id="shared-task",
-                model="test-agent",
-                outcome=outcome,
-                grader_evidence=grader_marker,
-                spans=spans,
-            )
-        )
-        trace_rows.append(trace)
-        span_rows.extend(normalized_spans)
-    assert store.add_traces_and_spans(trace_rows, span_rows)["imported_traces"] == 2
-    left, right = trace_rows
-    for trace in trace_rows:
-        assert grader_marker in trace["outcome_text"]
-    long_trace = left if long_outcome == "fail" else right
-    short_trace = right if long_outcome == "fail" else left
-    assert tail_marker in long_trace["behavior_text"][4000:]
-    assert grader_marker in short_trace["outcome_text"][:4000]
-
-    prompts: list[str] = []
-
-    replies = iter(
-        [
-            ("length", '{"turn":1,"summary":"The traces took'),
-            ("stop", '{"summary":"The traces took different actions."}'),
-            ("stop", '{"turn":40,"summary":"The traces took different actions."}'),
-            ("stop", '{"turn":1,"summary":"The traces took different actions."}'),
-        ]
+  )
+  store = app.state.registry.get_dataset("comparison")
+  grader_marker = "Grader-only scoring rationale"
+  tail_marker = "Evidence beyond the comparison limit"
+  trace_rows = []
+  span_rows = []
+  for outcome in ("fail", "pass"):
+    spans = [RawSpan(turn_number=1, kind="user", content=f"{outcome} observed behavior")]
+    if outcome == long_outcome:
+      spans.extend(
+        RawSpan(turn_number=turn, kind="assistant", content="detail " * 230) for turn in range(2, 5)
+      )
+      spans.append(RawSpan(turn_number=5, kind="assistant", content=tail_marker))
+    trace, normalized_spans = normalize_raw_trace(
+      RawTrace(
+        external_id=outcome,
+        source_format="jsonl",
+        task_id="shared-task",
+        model="test-agent",
+        outcome=outcome,
+        grader_evidence=grader_marker,
+        spans=spans,
+      )
     )
+    trace_rows.append(trace)
+    span_rows.extend(normalized_spans)
+  assert store.add_traces_and_spans(trace_rows, span_rows)["imported_traces"] == 2
+  left, right = trace_rows
+  for trace in trace_rows:
+    assert grader_marker in trace["outcome_text"]
+  long_trace = left if long_outcome == "fail" else right
+  short_trace = right if long_outcome == "fail" else left
+  assert tail_marker in long_trace["behavior_text"][4000:]
+  assert grader_marker in short_trace["outcome_text"][:4000]
 
-    async def reply(self, url, *, headers, json):
-        assert json["max_completion_tokens"] == 110
-        assert json["response_format"]["json_schema"]["schema"]["required"] == ["turn", "summary"]
-        prompts.append(json["messages"][-1]["content"])
-        finish_reason, content = next(replies)
-        return httpx.Response(
-            200,
-            json={"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]},
-        )
+  prompts: list[str] = []
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", reply)
-    left_id, right_id = left["trace_id"], right["trace_id"]
-    detail_path = f"/d/comparison/traces/{left_id}.json"
-
-    def submit_comparison(client: TestClient):
-        if mode == "single":
-            return client.post(
-                "/api/v1/datasets/comparison/compare/divergence",
-                params={"left_id": left_id, "right_id": right_id},
-            )
-        return client.post("/api/v1/datasets/comparison/runs", json={"run_type": "divergence"})
-
-    with TestClient(app) as client:
-        detail = client.get(detail_path)
-        assert detail.status_code == 200
-        public_trace = detail.json()
-        assert public_trace["trace_id"] == left_id and public_trace["turns"]
-        assert "behavior_text" not in public_trace and "outcome_text" not in public_trace
-
-        for error in (
-            "reached its output limit", "did not return a valid divergence turn",
-            "returned a turn outside the supplied trace evidence",
-        ):
-            failed = submit_comparison(client)
-            assert failed.status_code == 502, failed.text
-            assert error in failed.json()["detail"]
-            assert store.get_comparison(left_id, right_id) is None
-
-        response = submit_comparison(client)
-        assert response.status_code == 200, response.text
-        assert client.get(detail_path).json() == public_trace
-
-    result = response.json()
-    assert result["run"]["status"] == "succeeded"
-    assert [(row["left_trace_id"], row["right_trace_id"]) for row in result["comparisons"]] == [
-        (left_id, right_id)
+  replies = iter(
+    [
+      ("length", '{"turn":1,"summary":"The traces took'),
+      ("stop", '{"summary":"The traces took different actions."}'),
+      ("stop", '{"turn":40,"summary":"The traces took different actions."}'),
+      ("stop", '{"turn":1,"summary":"The traces took different actions."}'),
     ]
-    assert len(prompts) == 4 and all(prompt == prompts[0] for prompt in prompts)
-    assert result["comparisons"][0]["semantic_div_turn"] == 1
-    comparison_text = json.loads(prompts[0].partition("\n")[2])["input"]
-    assert left["behavior_text"][:4000] in comparison_text
-    assert right["behavior_text"][:4000] in comparison_text
-    assert tail_marker not in comparison_text
-    assert grader_marker not in comparison_text
+  )
+
+  async def reply(
+    self: httpx.AsyncClient, url: str, *, headers: dict[str, str], json: dict[str, Any]
+  ) -> httpx.Response:
+    assert json["max_completion_tokens"] == 110
+    assert json["response_format"]["json_schema"]["schema"]["required"] == ["turn", "summary"]
+    prompts.append(json["messages"][-1]["content"])
+    finish_reason, content = next(replies)
+    return httpx.Response(
+      200,
+      json={"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]},
+    )
+
+  monkeypatch.setattr(httpx.AsyncClient, "post", reply)
+  left_id, right_id = left["trace_id"], right["trace_id"]
+  detail_path = f"/d/comparison/traces/{left_id}.json"
+
+  with TestClient(app) as client:
+    if mode == "single":
+      submit_comparison = partial(
+        client.post,
+        "/api/v1/datasets/comparison/compare/divergence",
+        params={"left_id": left_id, "right_id": right_id},
+      )
+    else:
+      submit_comparison = partial(
+        client.post, "/api/v1/datasets/comparison/runs", json={"run_type": "divergence"}
+      )
+    detail = client.get(detail_path)
+    assert detail.status_code == 200
+    public_trace = detail.json()
+    assert public_trace["trace_id"] == left_id and public_trace["turns"]
+    assert "behavior_text" not in public_trace and "outcome_text" not in public_trace
+
+    for error in (
+      "reached its output limit",
+      "did not return a valid divergence turn",
+      "returned a turn outside the supplied trace evidence",
+    ):
+      failed = submit_comparison()
+      assert failed.status_code == 502, failed.text
+      assert error in failed.json()["detail"]
+      assert store.get_comparison(left_id, right_id) is None
+
+    response = submit_comparison()
+    assert response.status_code == 200, response.text
+    assert client.get(detail_path).json() == public_trace
+
+  result = response.json()
+  assert result["run"]["status"] == "succeeded"
+  assert [(row["left_trace_id"], row["right_trace_id"]) for row in result["comparisons"]] == [
+    (left_id, right_id)
+  ]
+  assert len(prompts) == 4 and all(prompt == prompts[0] for prompt in prompts)
+  assert result["comparisons"][0]["semantic_div_turn"] == 1
+  comparison_text = json.loads(prompts[0].partition("\n")[2])["input"]
+  assert left["behavior_text"][:4000] in comparison_text
+  assert right["behavior_text"][:4000] in comparison_text
+  assert tail_marker not in comparison_text
+  assert grader_marker not in comparison_text
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["window", "review"])
 async def test_provider_cancel_does_not_turn_unfinished_windows_into_clean_traces(
-    tmp_path: Path, monkeypatch, stage: str
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
-    store = DatasetStore("demo", str(tmp_path / "demo"))
-    trace, spans = normalize_raw_trace(
-        RawTrace(
-            external_id="cancellation",
-            source_format="jsonl",
-            spans=[
-                RawSpan(turn_number=turn, kind="assistant", content="A recorded action.")
-                for turn in range(1, 7)
-            ],
-        )
+  store = DatasetStore("demo", str(tmp_path / "demo"))
+  trace, spans = normalize_raw_trace(
+    RawTrace(
+      external_id="cancellation",
+      source_format="jsonl",
+      spans=[
+        RawSpan(turn_number=turn, kind="assistant", content="A recorded action.")
+        for turn in range(1, 7)
+      ],
     )
-    assert store.add_traces_and_spans([trace], spans)["imported_traces"] == 1
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
-    started = asyncio.Event()
-    finished = asyncio.Event()
+  )
+  assert store.add_traces_and_spans([trace], spans)["imported_traces"] == 1
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+  )
+  started = asyncio.Event()
+  finished = asyncio.Event()
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        if stage == "review" and output.__name__ == "Decision":
-            return output(value=False)
-        if stage == "review":
-            assert output is RequestCompletionReview
-        started.set()
-        try:
-            await asyncio.Future()
-        finally:
-            finished.set()
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    if stage == "review" and output.__name__ == "Decision":
+      return output(value=False)
+    if stage == "review":
+      assert output is RequestCompletionReview
+    started.set()
+    try:
+      await asyncio.Future()
+    finally:
+      finished.set()
+    raise AssertionError("The mock provider should have been cancelled.")
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    loop = ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    run = await loop.start_open_coding_run(store, mode="refresh_all", limit=1)
-    await asyncio.wait_for(started.wait(), timeout=10)
-    assert await loop.cancel_active_run(store)
-    assert finished.is_set()
-    cancelled_run = store.get_run(run["run_id"])
-    assert cancelled_run is not None
-    assert cancelled_run["status"] == "cancelled"
-    assert not any(r["run_id"] == run["run_id"] for r in store.read_rows("codes"))
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  run = await loop.start_open_coding_run(store, mode="refresh_all", limit=1)
+  await asyncio.wait_for(started.wait(), timeout=10)
+  assert await loop.cancel_active_run(store)
+  assert finished.is_set()
+  cancelled_run = store.get_run(run["run_id"])
+  assert cancelled_run is not None
+  assert cancelled_run["status"] == "cancelled"
+  assert not any(r["run_id"] == run["run_id"] for r in store.read_rows("codes"))
 
 
 @pytest.mark.parametrize(
-    ("model", "base_url", "missing_setting"),
-    [
-        (" ", "https://example.test/v1", "AUTOPSY_INFERENCE_MODEL"),
-        ("test", None, "AUTOPSY_INFERENCE_BASE_URL"),
-    ],
+  ("model", "base_url", "missing_setting"),
+  [
+    (" ", "https://example.test/v1", "AUTOPSY_INFERENCE_MODEL"),
+    ("test", None, "AUTOPSY_INFERENCE_BASE_URL"),
+  ],
 )
 def test_incomplete_provider_configuration_returns_service_unavailable(
-    tmp_path: Path, model: str, base_url: str | None, missing_setting: str
+  tmp_path: Path, model: str, base_url: str | None, missing_setting: str
 ) -> None:
-    settings = Settings(
-        storage_uri=str(tmp_path),
-        inference_provider="openai-compatible",
-        inference_model=model,
-        inference_base_url=base_url,
+  settings = Settings(
+    storage_uri=str(tmp_path),
+    inference_provider="openai-compatible",
+    inference_model=model,
+    inference_base_url=base_url,
+  )
+  assert not ProviderExecutor(settings).is_available
+  with TestClient(create_app(settings)) as client:
+    response = client.get("/d/demo/sql.json", params={"sql": "SELECT AI.IF('test') AS decision"})
+  assert response.status_code == 503
+  assert missing_setting in response.json()["detail"]
+
+
+def test_ad_hoc_classification_http_round_trip(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  calls = 0
+
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    nonlocal calls
+    calls += 1
+    if "provider-error" in prompt:
+      raise InferenceError("Model refused the request.")
+    return output(label="neutral")
+
+  def reject_datafusion(*arguments: object, **options: object) -> NoReturn:
+    pytest.fail("Provider-mode SQL must run in SQLite")
+
+  monkeypatch.setattr(DatasetStore, "execute_datafusion_sql", reject_datafusion)
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  app = create_app(
+    Settings(
+      storage_uri=str(tmp_path),
+      inference_provider="openai-compatible",
+      inference_model="test",
+      inference_base_url="https://example.test/v1",
     )
-    assert not ProviderExecutor(settings).is_available
-    with TestClient(create_app(settings)) as client:
-        response = client.get("/d/demo/sql.json", params={"sql": "SELECT AI.IF('test') AS decision"})
-    assert response.status_code == 503
-    assert missing_setting in response.json()["detail"]
+  )
+  with TestClient(app) as client:
+    health = client.get("/api/health").json()
+    assert health["backend"] == "sqlite"
+    assert health["inference_ready"] is True
+    path = "/api/v1/datasets/demo/classify"
+    body = {
+      "sql": "SELECT 'row-1' AS row_id, 'hello' AS input_text",
+      "labels": {"negative": "An explicit complaint", "neutral": "No complaint"},
+    }
+    preview = client.post(path, json={**body, "dry_run": True})
+    assert preview.json() == {"run_id": None, "rows": 1, "dry_run": True}
+    assert calls == 0
+    bad_sql = client.post(path, json={**body, "sql": "SELECT 1 WHERE FALSE"})
+    assert bad_sql.status_code == 400
 
-
-def test_ad_hoc_classification_http_round_trip(tmp_path: Path, monkeypatch) -> None:
-    calls = 0
-
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        nonlocal calls
-        calls += 1
-        if "provider-error" in prompt:
-            raise InferenceError("Model refused the request.")
-        return output(label="neutral")
-
-    def reject_datafusion(*args, **kwargs):
-        pytest.fail("Provider-mode SQL must run in SQLite")
-
-    monkeypatch.setattr(DatasetStore, "execute_datafusion_sql", reject_datafusion)
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    app = create_app(
-        Settings(
-            storage_uri=str(tmp_path),
-            inference_provider="openai-compatible",
-            inference_model="test",
-            inference_base_url="https://example.test/v1",
-        )
+    run = client.post(path, json=body)
+    assert run.status_code == 200, run.text
+    run_id = run.json()["run_id"]
+    sql = f"SELECT row_id, label FROM inference_labels WHERE run_id = '{run_id}'"
+    rows = client.get("/d/demo/sql.json", params={"sql": sql})
+    assert rows.json()["rows"] == [{"row_id": "row-1", "label": "neutral"}]
+    failure = client.post(
+      path, json={**body, "sql": body["sql"].replace("hello", "provider-error")}
     )
-    with TestClient(app) as client:
-        health = client.get("/api/health").json()
-        assert health["backend"] == "sqlite"
-        assert health["inference_ready"] is True
-        path = "/api/v1/datasets/demo/classify"
-        body = {
-            "sql": "SELECT 'row-1' AS row_id, 'hello' AS input_text",
-            "labels": {"negative": "An explicit complaint", "neutral": "No complaint"},
-        }
-        preview = client.post(path, json={**body, "dry_run": True})
-        assert preview.json() == {"run_id": None, "rows": 1, "dry_run": True}
-        assert calls == 0
-        bad_sql = client.post(path, json={**body, "sql": "SELECT 1 WHERE FALSE"})
-        assert bad_sql.status_code == 400
-
-        run = client.post(path, json=body)
-        assert run.status_code == 200, run.text
-        run_id = run.json()["run_id"]
-        sql = f"SELECT row_id, label FROM inference_labels WHERE run_id = '{run_id}'"
-        rows = client.get("/d/demo/sql.json", params={"sql": sql})
-        assert rows.json()["rows"] == [{"row_id": "row-1", "label": "neutral"}]
-        failure = client.post(
-            path, json={**body, "sql": body["sql"].replace("hello", "provider-error")}
-        )
-        assert failure.status_code == 502
-        all_labels = client.get(
-            "/d/demo/sql.json", params={"sql": "SELECT * FROM inference_labels"}
-        )
-        assert len(all_labels.json()["rows"]) == 1
-        other_dataset = client.get("/d/other/sql.json", params={"sql": sql})
-        assert other_dataset.json()["rows"] == []
-        query = "SELECT AI.CLASSIFY('hello', ['negative', 'neutral']) AS label"
-        result = client.get("/d/demo/sql.json", params={"sql": query})
-        assert result.status_code == 200, result.text
-        assert result.json()["engine"] == "sqlite"
-        assert result.json()["rows"] == [{"label": "neutral"}]
-        before = calls
-        explained = client.get("/d/demo/sql.json", params={"sql": query, "dry_run": True})
-        assert explained.status_code == 200, explained.text
-        assert explained.json()["explain"]["plan_text"]
-        assert calls == before
-        forbidden = client.get(
-            "/d/demo/sql.json", params={"sql": "ATTACH DATABASE ':memory:' AS other"}
-        )
-        assert forbidden.status_code == 400
+    assert failure.status_code == 502
+    all_labels = client.get("/d/demo/sql.json", params={"sql": "SELECT * FROM inference_labels"})
+    assert len(all_labels.json()["rows"]) == 1
+    other_dataset = client.get("/d/other/sql.json", params={"sql": sql})
+    assert other_dataset.json()["rows"] == []
+    query = "SELECT AI.CLASSIFY('hello', ['negative', 'neutral']) AS label"
+    result = client.get("/d/demo/sql.json", params={"sql": query})
+    assert result.status_code == 200, result.text
+    assert result.json()["engine"] == "sqlite"
+    assert result.json()["rows"] == [{"label": "neutral"}]
+    before = calls
+    explained = client.get("/d/demo/sql.json", params={"sql": query, "dry_run": True})
+    assert explained.status_code == 200, explained.text
+    assert explained.json()["explain"]["plan_text"]
+    assert calls == before
+    forbidden = client.get(
+      "/d/demo/sql.json", params={"sql": "ATTACH DATABASE ':memory:' AS other"}
+    )
+    assert forbidden.status_code == 400
 
 
-@pytest.mark.asyncio
-async def test_mcp_ai_sql_reuses_repeated_model_calls(tmp_path: Path, monkeypatch) -> None:
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_model="test")
-    executor = ProviderExecutor(cfg)
-    monkeypatch.setattr(mcp_server, "_settings", cfg)
-    monkeypatch.setattr(mcp_server, "_inference", executor)
-    monkeypatch.setattr(mcp_server, "_registry", StoreRegistry(cfg.storage_uri))
-    calls = 0
+async def test_mcp_ai_sql_reuses_repeated_model_calls(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+  )
+  executor = ProviderExecutor(settings)
+  monkeypatch.setattr(mcp_server, "_settings", settings)
+  monkeypatch.setattr(mcp_server, "_inference", executor)
+  monkeypatch.setattr(mcp_server, "_registry", StoreRegistry(settings.storage_uri))
+  calls = 0
 
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        nonlocal calls
-        calls += 1
-        return output(label="positive")
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    nonlocal calls
+    calls += 1
+    return output(label="positive")
 
-    async def discard_progress(*args, **kwargs):
-        return None
+  async def discard_progress(*arguments: object, **options: object) -> None:
+    return None
 
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    monkeypatch.setattr(mcp_server, "_emit_sql_progress", discard_progress)
-    query = """
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  monkeypatch.setattr(mcp_server, "_emit_sql_progress", discard_progress)
+  query = """
         SELECT AI.CLASSIFY('a review', ['positive', 'neutral']) AS label
         WHERE AI.CLASSIFY('a review', ['positive', 'neutral']) = 'positive'
     """
-    result = json.loads(await mcp_server.ea_run_sql("demo", query))
-    assert result["engine"] == "sqlite"
-    assert result["rows"] == [{"label": "positive"}]
-    assert calls == 1
+  result = json.loads(await mcp_server.ea_run_sql("demo", query))
+  assert result["engine"] == "sqlite"
+  assert result["rows"] == [{"label": "positive"}]
+  assert calls == 1
 
 
-@pytest.mark.asyncio
 async def test_ai_map_accepts_text_truncated_at_token_limit() -> None:
-    settings = Settings(
-        inference_provider="openai", inference_model="test", inference_api_key="test"
+  settings = Settings(inference_provider="openai", inference_model="test", inference_api_key="test")
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    assert body["max_completion_tokens"] == 5
+    assert "response_format" not in body
+    return httpx.Response(
+      200,
+      json={
+        "choices": [{"finish_reason": "length", "message": {"content": "A short"}}],
+      },
     )
 
-    def reply(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["max_completion_tokens"] == 5
-        assert "response_format" not in body
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"finish_reason": "length", "message": {"content": "A short"}}],
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-        result = await ModelProvider(settings).generate(client, "Explain", Completion, tokens=5)
-    assert result.text == "A short"
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    result = await ModelProvider(settings).generate(client, "Explain", Completion, tokens=5)
+  assert result.text == "A short"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("provider", "reply_body"),
-    [
-        (
-            "anthropic",
-            {"stop_reason": "max_tokens"},
-        ),
-        (
-            "vertex",
-            {
-                "candidates": [
-                    {"finishReason": "MAX_TOKENS"}
-                ]
-            },
-        ),
-    ],
+  ("provider", "reply_body"),
+  [
+    (
+      "anthropic",
+      {"stop_reason": "max_tokens"},
+    ),
+    (
+      "vertex",
+      {"candidates": [{"finishReason": "MAX_TOKENS"}]},
+    ),
+  ],
 )
-async def test_comparison_rejects_truncation_reported_by_hosted_provider(provider, reply_body) -> None:
-    settings = Settings(
-        inference_provider=provider,
-        inference_model="test",
-        inference_api_key="test",
-        inference_vertex_project="test",
-    )
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=reply_body))
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(InferenceError, match="Semantic comparison reached its output limit"):
-            await ModelProvider(settings).generate(client, "Compare", ComparisonResult)
+async def test_comparison_rejects_truncation_reported_by_hosted_provider(
+  provider: Literal["openai", "anthropic", "vertex"], reply_body: dict[str, Any]
+) -> None:
+  settings = Settings(
+    inference_provider=provider,
+    inference_model="test",
+    inference_api_key="test",
+    inference_vertex_project="test",
+  )
+  transport = httpx.MockTransport(lambda request: httpx.Response(200, json=reply_body))
+  async with httpx.AsyncClient(transport=transport) as client:
+    with pytest.raises(InferenceError, match="Semantic comparison reached its output limit"):
+      await ModelProvider(settings).generate(client, "Compare", ComparisonResult)
 
 
 def test_provider_api_rejects_cross_site_and_requires_remote_token(tmp_path: Path) -> None:
-    path = "/d/demo/sql.json"
-    params = {"sql": "SELECT 1 AS result"}
-    settings = Settings(
-        storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+  path = "/d/demo/sql.json"
+  params = {"sql": "SELECT 1 AS result"}
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_model="test"
+  )
+  with TestClient(create_app(settings), base_url="http://localhost") as client:
+    for fetch_site in ("cross-site", "same-site"):
+      assert (
+        client.get(path, params=params, headers={"Sec-Fetch-Site": fetch_site}).status_code == 403
+      )
+    assert (
+      client.get(path, params=params, headers={"Origin": "http://localhost"}).status_code == 200
     )
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        for fetch_site in ("cross-site", "same-site"):
-            assert (
-                client.get(path, params=params, headers={"Sec-Fetch-Site": fetch_site}).status_code
-                == 403
-            )
-        assert (
-            client.get(path, params=params, headers={"Origin": "http://localhost"}).status_code
-            == 200
-        )
 
-    remote = settings.model_copy(update={"host": "0.0.0.0", "api_token": "test-token"})
-    with TestClient(create_app(remote), base_url="https://autopsy.example") as client:
-        assert client.get(path, params=params).status_code == 401
-        assert (
-            client.get(
-                path, params=params, headers={"Authorization": "Bearer test-token"}
-            ).status_code
-            == 200
-        )
-
-
-@pytest.mark.asyncio
-async def test_ad_hoc_evaluation_budget_and_chart_failure(tmp_path: Path, monkeypatch) -> None:
-    cfg = Settings(
-        storage_uri=str(tmp_path),
-        inference_provider="openai",
-        inference_model="test",
-        inference_sql_ai_limit=1,
+  remote = settings.model_copy(update={"host": "0.0.0.0", "api_token": "test-token"})
+  with TestClient(create_app(remote), base_url="https://autopsy.example") as client:
+    assert client.get(path, params=params).status_code == 401
+    assert (
+      client.get(path, params=params, headers={"Authorization": "Bearer test-token"}).status_code
+      == 200
     )
-    registry = StoreRegistry(str(tmp_path))
-    executor = ProviderExecutor(cfg)
-    monkeypatch.setattr(mcp_server, "_settings", cfg)
-    monkeypatch.setattr(mcp_server, "_inference", executor)
-    monkeypatch.setattr(mcp_server, "_registry", registry)
-    calls = 0
-
-    async def generate(self, client, prompt, output, *, tokens=None, images=()):
-        nonlocal calls
-        calls += 1
-        return output(text="ok")
-
-    monkeypatch.setattr(ModelProvider, "generate", generate)
-    chart = await mcp_server.ea_create_chart(
-        "demo",
-        "Example",
-        sql="SELECT AI.MAP(x, 'Summarize') AS result FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
-    )
-    assert "exceeded its model evaluation limit" in json.loads(chart)["error"]
-    assert calls == 1
 
 
-@pytest.mark.asyncio
-async def test_initial_agent_stream_disconnect_removes_mcp_config(
-    tmp_path: Path, monkeypatch
+async def test_ad_hoc_evaluation_budget_and_chart_failure(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from autopsy import agent
+  settings = Settings(
+    storage_uri=str(tmp_path),
+    inference_provider="openai",
+    inference_model="test",
+    inference_sql_ai_limit=1,
+  )
+  registry = StoreRegistry(str(tmp_path))
+  executor = ProviderExecutor(settings)
+  monkeypatch.setattr(mcp_server, "_settings", settings)
+  monkeypatch.setattr(mcp_server, "_inference", executor)
+  monkeypatch.setattr(mcp_server, "_registry", registry)
+  calls = 0
 
-    cfg = Settings(storage_uri=str(tmp_path), inference_provider="openai", inference_api_key="test")
-    store = DatasetStore("demo", str(tmp_path / "demo"))
-    runner = agent.ClaudeCodeAgentRunner(
-        cfg, ErrorAnalysisLoop(cfg, ProviderExecutor(cfg), EventBus())
-    )
-    monkeypatch.setattr(agent.shutil, "which", lambda command: f"/unused/{command}")
-    monkeypatch.setattr(agent.tempfile, "tempdir", str(tmp_path))
+  async def generate(
+    self: ModelProvider,
+    client: httpx.AsyncClient,
+    prompt: str,
+    output: type[Any],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> ModelOutput:
+    nonlocal calls
+    calls += 1
+    return output(text="ok")
 
-    stream = runner.chat_stream(store, message="Hi")
-    assert (await anext(stream))["type"] == "status"
-    assert list(tmp_path.glob("tmp*.json"))
-    await stream.aclose()
-    assert not list(tmp_path.glob("tmp*.json"))
+  monkeypatch.setattr(ModelProvider, "generate", generate)
+  chart = await mcp_server.ea_create_chart(
+    "demo",
+    "Example",
+    sql="SELECT AI.MAP(x, 'Summarize') AS result FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
+  )
+  assert "exceeded its model evaluation limit" in json.loads(chart)["error"]
+  assert calls == 1
+
+
+async def test_initial_agent_stream_disconnect_removes_mcp_config(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  settings = Settings(
+    storage_uri=str(tmp_path), inference_provider="openai", inference_api_key="test"
+  )
+  store = DatasetStore("demo", str(tmp_path / "demo"))
+  runner = agent.ClaudeCodeAgentRunner(
+    settings, ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
+  )
+  monkeypatch.setattr(agent.shutil, "which", lambda command: f"/unused/{command}")
+  monkeypatch.setattr(agent.tempfile, "tempdir", str(tmp_path))
+
+  stream = runner.chat_stream(store, message="Hi")
+  assert (await anext(stream))["type"] == "status"
+  assert list(tmp_path.glob("tmp*.json"))
+  await stream.aclose()
+  assert not list(tmp_path.glob("tmp*.json"))

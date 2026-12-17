@@ -4,25 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import time
+from collections import Counter
 from collections.abc import Mapping
+from importlib import import_module
 from typing import Any
 from uuid import uuid4
 
 import httpx
 
 try:
-    from mcp.server.mcpserver import MCPServer as _MCPServer
+  from mcp.server.mcpserver import MCPServer as _MCPServer
 except ImportError:
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
+  _MCPServer = getattr(import_module("mcp.server.fastmcp"), "FastMCP")
 
 from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
-from autopsy.ai_sql import ProviderExecutor, encode_blob_rows, is_ai_sql
+from autopsy.ai_sql.inference import ProviderExecutor
+from autopsy.ai_sql.multimodal import encode_blob_rows
+from autopsy.ai_sql.sqlite import is_ai_sql
 from autopsy.config import get_settings
 from autopsy.importers import import_path_into_store
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
 from autopsy.schemas import ClassificationRequest
 from autopsy.store import StoreRegistry
+
+logger = logging.getLogger(__name__)
 
 mcp = _MCPServer("autopsy")
 
@@ -34,556 +42,579 @@ _loop = ErrorAnalysisLoop(_settings, _inference, _bus)
 
 
 def _remote_base() -> str | None:
-    url = os.environ.get("AUTOPSY_URL", "").strip().rstrip("/")
-    return url or None
+  url = os.environ.get("AUTOPSY_URL", "").strip().rstrip("/")
+  return url or None
 
 
 def _api_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {_settings.api_token}"} if _settings.api_token else {}
+  return {"Authorization": f"Bearer {_settings.api_token}"} if _settings.api_token else {}
 
 
 def _ui_link(path: str) -> str:
-    base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
-    return f"{base}{path}"
+  base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
+  return f"{base}{path}"
 
 
 @mcp.tool()
 def ea_list_datasets() -> str:
-    """List all LanceDB datasets available in autopsy."""
-    if _remote_base():
-        r = httpx.get(f"{_remote_base()}/d.json", headers=_api_headers(), timeout=15)
-        r.raise_for_status()
-        return r.text
-    return json.dumps({"datasets": _registry.list_datasets()}, indent=2)
+  """List all LanceDB datasets available in autopsy."""
+  if _remote_base():
+    r = httpx.get(f"{_remote_base()}/d.json", headers=_api_headers(), timeout=15)
+    r.raise_for_status()
+    return r.text
+  return json.dumps({"datasets": _registry.list_datasets()}, indent=2)
 
 
 @mcp.tool()
 def ea_import_traces(path: str, dataset: str, fmt: str = "auto", scrub_secrets: bool = True) -> str:
-    """Batch-import dumped trace files (Claude Code JSONL, OTLP JSON, Langfuse, Braintrust, generic JSONL) into a LanceDB dataset."""
-    ds = _registry.create_dataset(dataset)
-    res = import_path_into_store(ds, path, fmt=fmt, scrub_secrets=scrub_secrets)
-    res["ui_url"] = _ui_link(f"/ui/?dataset={dataset}")
-    res["json_url"] = _ui_link(f"/d/{dataset}/traces.json")
-    return json.dumps(res, indent=2)
+  """Batch-import dumped trace files (Claude Code JSONL, OTLP JSON, Langfuse, Braintrust, generic JSONL) into a LanceDB dataset."""
+  ds = _registry.create_dataset(dataset)
+  result = import_path_into_store(ds, path, fmt=fmt, scrub_secrets=scrub_secrets)
+  result["ui_url"] = _ui_link(f"/ui/?dataset={dataset}")
+  result["json_url"] = _ui_link(f"/d/{dataset}/traces.json")
+  return json.dumps(result, indent=2)
 
 
 @mcp.tool()
 def ea_list_traces(
-    dataset: str,
-    outcome: str | None = None,
-    axial_code: str | None = None,
-    open_code_state: str | None = None,
-    model: str | None = None,
-    q: str | None = None,
-    limit: int = 25,
+  dataset: str,
+  outcome: str | None = None,
+  axial_code: str | None = None,
+  open_code_state: str | None = None,
+  model: str | None = None,
+  q: str | None = None,
+  limit: int = 25,
 ) -> str:
-    """List traces with optional filters for outcome, axial_code, open_code_state (coded|uncoded|no_issue|review_unavailable), model, and full-text search q."""
-    ds = _registry.get_dataset(dataset)
-    res = ds.query_traces(
-        outcome=outcome,
-        axial_code=axial_code,
-        open_code_state=open_code_state,
-        model=model,
-        q=q,
-        limit=limit,
-    )
-    res["ui_url"] = _ui_link(f"/ui/?dataset={dataset}")
-    return json.dumps(res, indent=2, default=str)
+  """List traces with optional filters for outcome, axial_code, open_code_state (coded|uncoded|no_issue|review_unavailable), model, and full-text search q."""
+  ds = _registry.get_dataset(dataset)
+  result = ds.query_traces(
+    outcome=outcome,
+    axial_code=axial_code,
+    open_code_state=open_code_state,
+    model=model,
+    q=q,
+    limit=limit,
+  )
+  result["ui_url"] = _ui_link(f"/ui/?dataset={dataset}")
+  return json.dumps(result, indent=2, default=str)
 
 
 @mcp.tool()
 def ea_get_trace(dataset: str, trace_id: str) -> str:
-    """Fetch a trace with all sequential turns (1..N), tool calls, thinking, notes, open code, and axial codes."""
-    ds = _registry.get_dataset(dataset)
-    det = ds.get_trace_detail(trace_id)
-    if not det:
-        return json.dumps({"error": f"Trace not found: {trace_id}"})
-    det["ui_url"] = _ui_link(f"/ui/?dataset={dataset}&trace={trace_id}")
-    return json.dumps(det, indent=2, default=str)
+  """Fetch a trace with all sequential turns (1..N), tool calls, thinking, notes, open code, and axial codes."""
+  ds = _registry.get_dataset(dataset)
+  det = ds.get_trace_detail(trace_id)
+  if not det:
+    return json.dumps({"error": f"Trace not found: {trace_id}"})
+  det["ui_url"] = _ui_link(f"/ui/?dataset={dataset}&trace={trace_id}")
+  return json.dumps(det, indent=2, default=str)
 
 
 @mcp.tool()
 async def ea_add_note(
-    dataset: str,
-    trace_id: str,
-    note_text: str,
-    turn_number: int = 0,
-    suggested_code: str = "",
+  dataset: str,
+  trace_id: str,
+  note_text: str,
+  turn_number: int = 0,
+  suggested_code: str = "",
 ) -> str:
-    """Attach an analyst note to a trace (or specific turn) to guide background open coding."""
-    ds = _registry.get_dataset(dataset)
-    ann = await ds.add_annotation(
-        {
-            "trace_id": trace_id,
-            "note_text": note_text,
-            "turn_number": turn_number,
-            "suggested_code": suggested_code,
-            "is_exemplar": True,
-        }
-    )
-    return json.dumps(ann, indent=2)
+  """Attach an analyst note to a trace (or specific turn) to guide background open coding."""
+  ds = _registry.get_dataset(dataset)
+  ann = await ds.add_annotation(
+    {
+      "trace_id": trace_id,
+      "note_text": note_text,
+      "turn_number": turn_number,
+      "suggested_code": suggested_code,
+      "is_exemplar": True,
+    }
+  )
+  return json.dumps(ann, indent=2)
 
 
 @mcp.tool()
 async def ea_delete_note(dataset: str, annotation_id: str) -> str:
-    """Delete an analyst note by ID."""
-    ds = _registry.get_dataset(dataset)
-    deleted = await ds.delete_annotation(annotation_id)
-    return json.dumps({"deleted": deleted, "annotation_id": annotation_id})
+  """Delete an analyst note by ID."""
+  ds = _registry.get_dataset(dataset)
+  deleted = await ds.delete_annotation(annotation_id)
+  return json.dumps({"deleted": deleted, "annotation_id": annotation_id})
 
 
 @mcp.tool()
 async def ea_start_open_coding(
-    dataset: str,
-    mode: str = "uncoded_first",
-    limit: int | None = None,
-    dry_run: bool = False,
+  dataset: str,
+  mode: str = "uncoded_first",
+  limit: int | None = None,
+  dry_run: bool = False,
 ) -> str:
-    """Run model-backed open coding over traces using current analyst notes (mode: uncoded_first | refresh_all; dry_run=True shows explain cost preview)."""
-    ds = _registry.get_dataset(dataset)
-    run = await _loop.start_open_coding_run(
-        ds, mode=mode, limit=limit, dry_run=dry_run, await_completion=True
-    )
-    return json.dumps(run, indent=2, default=str)
+  """Run model-backed open coding over traces using current analyst notes (mode: uncoded_first | refresh_all; dry_run=True shows explain cost preview)."""
+  ds = _registry.get_dataset(dataset)
+  run = await _loop.start_open_coding_run(
+    ds, mode=mode, limit=limit, dry_run=dry_run, await_completion=True
+  )
+  return json.dumps(run, indent=2, default=str)
 
 
 @mcp.tool()
 def ea_list_open_codes(dataset: str) -> str:
-    """List active open codes grouped by frequency."""
-    ds = _registry.get_dataset(dataset)
-    return json.dumps({"dataset": dataset, "open_codes": ds.list_active_open_codes()}, indent=2)
+  """List active open codes grouped by frequency."""
+  ds = _registry.get_dataset(dataset)
+  return json.dumps({"dataset": dataset, "open_codes": ds.list_active_open_codes()}, indent=2)
 
 
 @mcp.tool()
 async def ea_propose_axial_codes(dataset: str) -> str:
-    """Synthesize active open codes and notes into candidate Axial Codes."""
-    ds = _registry.get_dataset(dataset)
-    items = await propose_axial_codes_with_agent(ds)
-    return json.dumps({"dataset": dataset, "axial_codes": items}, indent=2)
+  """Synthesize active open codes and notes into candidate Axial Codes."""
+  ds = _registry.get_dataset(dataset)
+  items = await propose_axial_codes_with_agent(ds)
+  return json.dumps({"dataset": dataset, "axial_codes": items}, indent=2)
 
 
 @mcp.tool()
 async def ea_merge_axial_codes(
-    dataset: str,
-    source_ids: list[str],
-    target_name: str | None = None,
-    target_definition: str | None = None,
+  dataset: str,
+  source_ids: list[str],
+  target_name: str | None = None,
+  target_definition: str | None = None,
 ) -> str:
-    """Merge 2 or more Axial Codes into one and remap linked traces."""
-    ds = _registry.get_dataset(dataset)
-    merged = await ds.merge_axial_codes(
-        source_ids, target_name=target_name, target_definition=target_definition
-    )
-    return json.dumps(merged, indent=2)
+  """Merge 2 or more Axial Codes into one and remap linked traces."""
+  ds = _registry.get_dataset(dataset)
+  merged = await ds.merge_axial_codes(
+    source_ids, target_name=target_name, target_definition=target_definition
+  )
+  return json.dumps(merged, indent=2)
 
 
 @mcp.tool()
 async def ea_apply_axial_codes(dataset: str) -> str:
-    """Use the configured model to apply active axial codes to each trace's recorded behavior."""
-    ds = _registry.get_dataset(dataset)
-    res = await _loop.apply_axial_codes(ds)
-    return json.dumps(res, indent=2, default=str)
+  """Use the configured model to apply active axial codes to each trace's recorded behavior."""
+  ds = _registry.get_dataset(dataset)
+  result = await _loop.apply_axial_codes(ds)
+  return json.dumps(result, indent=2, default=str)
 
 
 @mcp.tool()
 async def ea_compare_traces(dataset: str, left_trace_id: str, right_trace_id: str) -> str:
-    """Compare two traces side-by-side with structural alignment and model-backed semantic divergence."""
-    ds = _registry.get_dataset(dataset)
-    left = ds.get_trace_detail(left_trace_id)
-    right = ds.get_trace_detail(right_trace_id)
-    if not left or not right:
-        return json.dumps({"error": "One or both trace IDs were not found"})
-    div_turn = compute_structural_divergence(left, right)
-    res = await _loop.run_semantic_divergence(ds, left_id=left_trace_id, right_id=right_trace_id)
-    cmp = res["comparisons"][0] if res["comparisons"] else None
-    return json.dumps(
-        {
-            "left_trace_id": left_trace_id,
-            "right_trace_id": right_trace_id,
-            "structural_div_turn": div_turn,
-            "semantic_divergence": cmp["divergence_summary"] if cmp else None,
-            "ui_url": _ui_link(f"/ui/?dataset={dataset}&compare={left_trace_id},{right_trace_id}"),
-        },
-        indent=2,
-    )
+  """Compare two traces side-by-side with structural alignment and model-backed semantic divergence."""
+  ds = _registry.get_dataset(dataset)
+  left = ds.get_trace_detail(left_trace_id)
+  right = ds.get_trace_detail(right_trace_id)
+  if not left or not right:
+    return json.dumps({"error": "One or both trace IDs were not found"})
+  div_turn = compute_structural_divergence(left, right)
+  result = await _loop.run_semantic_divergence(ds, left_id=left_trace_id, right_id=right_trace_id)
+  cmp = result["comparisons"][0] if result["comparisons"] else None
+  return json.dumps(
+    {
+      "left_trace_id": left_trace_id,
+      "right_trace_id": right_trace_id,
+      "structural_div_turn": div_turn,
+      "semantic_divergence": cmp["divergence_summary"] if cmp else None,
+      "ui_url": _ui_link(f"/ui/?dataset={dataset}&compare={left_trace_id},{right_trace_id}"),
+    },
+    indent=2,
+  )
 
 
 async def _emit_sql_progress(dataset: str, payload: dict[str, Any]) -> None:
-    base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
-    try:
-        async with httpx.AsyncClient(timeout=2.5, headers=_api_headers()) as client:
-            await client.post(
-                f"{base}/api/v1/datasets/{dataset}/ui/sql-progress",
-                json=payload,
-            )
-    except Exception:
-        pass
+  base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
+  try:
+    async with httpx.AsyncClient(timeout=2.5, headers=_api_headers()) as client:
+      await client.post(
+        f"{base}/api/v1/datasets/{dataset}/ui/sql-progress",
+        json=payload,
+      )
+  except (httpx.HTTPError, httpx.InvalidURL):
+    logger.debug("Could not deliver SQL progress", exc_info=True)
 
 
 @mcp.tool()
 async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
-    """Execute SQL or AI-SQL over a dataset. Use dry_run=True to see the query plan."""
-    import time
+  """Execute SQL or AI-SQL over a dataset. Use dry_run=True to see the query plan."""
+  try:
+    ds = _registry.get_dataset(dataset)
+    if _settings.inference_provider or is_ai_sql(sql):
+      tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
+      model_name = _settings.inference_model
+      if dry_run:
+        explain = _inference.explain(sql, tbls)
+        return json.dumps({"engine": "sqlite", "explain": explain.__dict__}, indent=2)
 
-    try:
-        ds = _registry.get_dataset(dataset)
-        if _settings.inference_provider or is_ai_sql(sql):
-            tbls = await asyncio.to_thread(_inference.query_tables, ds, sql)
-            model_name = _settings.inference_model
-            if dry_run:
-                explain = _inference.explain(sql, tbls)
-                return json.dumps({"engine": "sqlite", "explain": explain.__dict__}, indent=2)
+      qid = f"{dataset}:mcp_sql:{uuid4().hex}"
+      t0 = time.monotonic()
+      rows: list[dict[str, Any]] = []
 
-            qid = f"{dataset}:mcp_sql:{uuid4().hex}"
-            t0 = time.monotonic()
-            rows: list[dict[str, Any]] = []
+      sql_preview = sql.strip()[:2048]
 
-            sql_preview = sql.strip()[:2048]
+      def sample_rows() -> list[dict[str, Any]]:
+        return [
+          {
+            column: value[:256] + "…" if isinstance(value, str) and len(value) > 256 else value
+            for column, value in list(row.items())[:16]
+          }
+          for row in rows[-6:]
+        ]
 
-            def sample_rows() -> list[dict[str, Any]]:
-                return [
-                    {
-                        column: value[:256] + "…" if isinstance(value, str) and len(value) > 256 else value
-                        for column, value in list(row.items())[:16]
-                    }
-                    for row in rows[-6:]
-                ]
+      async def _heartbeat() -> None:
+        while True:
+          await _emit_sql_progress(
+            dataset,
+            {
+              "query_id": qid,
+              "status": "streaming" if rows else "running",
+              "sql": sql_preview,
+              "rows_done": len(rows),
+              "total_rows": 0,
+              "elapsed_s": round(time.monotonic() - t0, 1),
+              "model": model_name,
+              "sample_rows": sample_rows(),
+            },
+          )
+          await asyncio.sleep(5.0)
 
-            async def _heartbeat() -> None:
-                while True:
-                    await _emit_sql_progress(
-                        dataset,
-                        {
-                            "query_id": qid,
-                            "status": "streaming" if rows else "running",
-                            "sql": sql_preview,
-                            "rows_done": len(rows),
-                            "total_rows": 0,
-                            "elapsed_s": round(time.monotonic() - t0, 1),
-                            "model": model_name,
-                            "sample_rows": sample_rows(),
-                        },
-                    )
-                    await asyncio.sleep(5.0)
-
-            heartbeat = asyncio.create_task(_heartbeat())
-            last_emit = 0.0
-            try:
-                async for batch, _ in _inference.execute_stream(
-                    query_id=qid, sql=sql, tables=tbls, batch_rows=64
-                ):
-                    rows.extend(encode_blob_rows(batch))
-                    now_m = time.monotonic()
-                    if now_m - last_emit >= 0.4 or len(rows) <= 64:
-                        last_emit = now_m
-                        await _emit_sql_progress(
-                            dataset,
-                            {
-                                "query_id": qid,
-                                "status": "streaming",
-                                "sql": sql_preview,
-                                "rows_done": len(rows),
-                                "total_rows": 0,
-                                "elapsed_s": round(now_m - t0, 1),
-                                "model": model_name,
-                                "sample_rows": sample_rows(),
-                            },
-                        )
-            except Exception as run_exc:
-                await _emit_sql_progress(
-                    dataset,
-                    {
-                        "query_id": qid,
-                        "status": "error",
-                        "sql": sql_preview,
-                        "rows_done": len(rows),
-                        "total_rows": 0,
-                        "elapsed_s": round(time.monotonic() - t0, 1),
-                        "model": model_name,
-                        "error": str(run_exc),
-                        "sample_rows": sample_rows(),
-                    },
-                )
-                raise
-            finally:
-                heartbeat.cancel()
-
+      heartbeat = asyncio.create_task(_heartbeat())
+      last_emit = 0.0
+      try:
+        async for batch, _ in _inference.execute_stream(
+          query_id=qid, sql=sql, tables=tbls, batch_rows=64
+        ):
+          rows.extend(encode_blob_rows(batch))
+          now_m = time.monotonic()
+          if now_m - last_emit >= 0.4 or len(rows) <= 64:
+            last_emit = now_m
             await _emit_sql_progress(
-                dataset,
-                {
-                    "query_id": qid,
-                    "status": "done",
-                    "sql": sql_preview,
-                    "rows_done": len(rows),
-                    "total_rows": len(rows),
-                    "elapsed_s": round(time.monotonic() - t0, 1),
-                    "model": model_name,
-                    "sample_rows": sample_rows(),
-                },
+              dataset,
+              {
+                "query_id": qid,
+                "status": "streaming",
+                "sql": sql_preview,
+                "rows_done": len(rows),
+                "total_rows": 0,
+                "elapsed_s": round(now_m - t0, 1),
+                "model": model_name,
+                "sample_rows": sample_rows(),
+              },
             )
-            # Compute exact summaries over ALL returned rows so Claude never loses counts past rows[:100]
-            from collections import Counter
+      except Exception as run_exc:
+        await _emit_sql_progress(
+          dataset,
+          {
+            "query_id": qid,
+            "status": "error",
+            "sql": sql_preview,
+            "rows_done": len(rows),
+            "total_rows": 0,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+            "model": model_name,
+            "error": str(run_exc),
+            "sample_rows": sample_rows(),
+          },
+        )
+        raise
+      finally:
+        heartbeat.cancel()
 
-            summary: dict[str, Any] = {"total_rows": len(rows)}
-            if rows:
-                cols = list(rows[0].keys())
-                val_counts: dict[str, Mapping[str, int | float]] = {}
-                bool_cols: list[str] = []
-                group_cols = [c for c in ("model", "domain", "outcome", "status", "persona") if c in cols]
-                for c in cols:
-                    if c in ("trace_id", "window_id", "task_id", "behavior_text", "outcome_text", "content", "window_text", "summary"):
-                        continue
-                    vals = [r.get(c) for r in rows]
-                    if any(isinstance(v, str) and (len(v) > 256 or v.startswith("data:")) for v in vals):
-                        continue
-                    if all(isinstance(v, bool) or v is None for v in vals) and any(isinstance(v, bool) for v in vals):
-                        bool_cols.append(c)
-                        t_cnt = sum(1 for v in vals if v is True)
-                        f_cnt = sum(1 for v in vals if v is False)
-                        val_counts[c] = {"true": t_cnt, "false": f_cnt, "true_pct": round(100.0 * t_cnt / max(1, t_cnt + f_cnt), 2)}
-                    else:
-                        cnt = Counter(str(v) for v in vals)
-                        if len(cnt) <= 20:
-                            val_counts[c] = dict(cnt.most_common(20))
-                if val_counts:
-                    summary["column_counts"] = val_counts
-                if bool_cols and group_cols:
-                    breakdowns: dict[str, list[dict[str, Any]]] = {}
-                    for bcol in bool_cols[:3]:
-                        for gcol in group_cols[:3]:
-                            grp: dict[str, list[bool]] = {}
-                            for r in rows:
-                                v = r.get(bcol)
-                                group = str(r.get(gcol))
-                                if isinstance(v, bool) and len(group) <= 256 and not group.startswith("data:"):
-                                    grp.setdefault(group, []).append(v)
-                            breakdowns[f"{bcol}_by_{gcol}"] = [
-                                {
-                                    gcol: gk,
-                                    "total": len(gvals),
-                                    "true": sum(1 for x in gvals if x),
-                                    "true_pct": round(100.0 * sum(1 for x in gvals if x) / max(1, len(gvals)), 1),
-                                }
-                                for gk, gvals in sorted(grp.items())
-                            ]
-                    summary["breakdowns"] = breakdowns
-
-            return json.dumps(
+      await _emit_sql_progress(
+        dataset,
+        {
+          "query_id": qid,
+          "status": "done",
+          "sql": sql_preview,
+          "rows_done": len(rows),
+          "total_rows": len(rows),
+          "elapsed_s": round(time.monotonic() - t0, 1),
+          "model": model_name,
+          "sample_rows": sample_rows(),
+        },
+      )
+      # Compute exact summaries over ALL returned rows so Claude never loses counts past rows[:100]
+      summary: dict[str, Any] = {"total_rows": len(rows)}
+      if rows:
+        cols = list(rows[0].keys())
+        val_counts: dict[str, Mapping[str, int | float]] = {}
+        bool_cols: list[str] = []
+        group_cols = [c for c in ("model", "domain", "outcome", "status", "persona") if c in cols]
+        for c in cols:
+          if c in (
+            "trace_id",
+            "window_id",
+            "task_id",
+            "behavior_text",
+            "outcome_text",
+            "content",
+            "window_text",
+            "summary",
+          ):
+            continue
+          vals = [r.get(c) for r in rows]
+          if any(isinstance(v, str) and (len(v) > 256 or v.startswith("data:")) for v in vals):
+            continue
+          if all(isinstance(v, bool) or v is None for v in vals) and any(
+            isinstance(v, bool) for v in vals
+          ):
+            bool_cols.append(c)
+            t_cnt = sum(1 for v in vals if v is True)
+            f_cnt = sum(1 for v in vals if v is False)
+            val_counts[c] = {
+              "true": t_cnt,
+              "false": f_cnt,
+              "true_pct": round(100.0 * t_cnt / max(1, t_cnt + f_cnt), 2),
+            }
+          else:
+            cnt = Counter(str(v) for v in vals)
+            if len(cnt) <= 20:
+              val_counts[c] = dict(cnt.most_common(20))
+        if val_counts:
+          summary["column_counts"] = val_counts
+        if bool_cols and group_cols:
+          breakdowns: dict[str, list[dict[str, Any]]] = {}
+          for bcol in bool_cols[:3]:
+            for gcol in group_cols[:3]:
+              grp: dict[str, list[bool]] = {}
+              for r in rows:
+                v = r.get(bcol)
+                group = str(r.get(gcol))
+                if isinstance(v, bool) and len(group) <= 256 and not group.startswith("data:"):
+                  grp.setdefault(group, []).append(v)
+              breakdowns[f"{bcol}_by_{gcol}"] = [
                 {
-                    "engine": "sqlite",
-                    "total_rows": len(rows),
-                    "elapsed_s": round(time.monotonic() - t0, 1),
-                    "summary": summary,
-                    "truncated": len(rows) > 100,
-                    "rows": rows[:100],
-                },
-                indent=2,
-                default=str,
-            )
+                  gcol: gk,
+                  "total": len(gvals),
+                  "true": sum(1 for x in gvals if x),
+                  "true_pct": round(100.0 * sum(1 for x in gvals if x) / max(1, len(gvals)), 1),
+                }
+                for gk, gvals in sorted(grp.items())
+              ]
+          summary["breakdowns"] = breakdowns
 
-        cols, rows = ds.execute_datafusion_sql(sql, inference_labels=_inference.labels_for_sql(dataset, sql))
-        return json.dumps({"engine": "datafusion", "columns": cols, "rows": rows[:200]}, indent=2, default=str)
-    except Exception as exc:
-        return json.dumps({"error": str(exc)}, indent=2)
+      return json.dumps(
+        {
+          "engine": "sqlite",
+          "total_rows": len(rows),
+          "elapsed_s": round(time.monotonic() - t0, 1),
+          "summary": summary,
+          "truncated": len(rows) > 100,
+          "rows": rows[:100],
+        },
+        indent=2,
+        default=str,
+      )
+
+    cols, rows = ds.execute_datafusion_sql(
+      sql, inference_labels=_inference.labels_for_sql(dataset, sql)
+    )
+    return json.dumps(
+      {"engine": "datafusion", "columns": cols, "rows": rows[:200]}, indent=2, default=str
+    )
+  except Exception as exc:
+    return json.dumps({"error": str(exc)}, indent=2)
 
 
 @mcp.tool()
 async def ea_classify_rows(
-    dataset: str, sql: str, labels: dict[str, str], limit: int = 100, dry_run: bool = False
+  dataset: str, sql: str, labels: dict[str, str], limit: int = 100, dry_run: bool = False
 ) -> str:
-    """Classify SQL-selected row_id and input_text values. Query inference_labels by the returned run_id."""
-    try:
-        request = ClassificationRequest(sql=sql, labels=labels, limit=limit, dry_run=dry_run)
-        result = await _inference.classify(_registry.get_dataset(dataset), request)
-        return json.dumps(result)
-    except Exception as exc:
-        return json.dumps({"error": str(exc)})
+  """Classify SQL-selected row_id and input_text values. Query inference_labels by the returned run_id."""
+  try:
+    request = ClassificationRequest(sql=sql, labels=labels, limit=limit, dry_run=dry_run)
+    result = await _inference.classify(_registry.get_dataset(dataset), request)
+    return json.dumps(result)
+  except Exception as exc:
+    return json.dumps({"error": str(exc)})
 
 
 @mcp.tool()
 def ea_get_charts(dataset: str) -> str:
-    """Return structured chart series (axial counts, model breakdown, saturation curve) and Mosaic specs."""
-    ds = _registry.get_dataset(dataset)
-    return json.dumps(build_charts_payload(ds), indent=2)
+  """Return structured chart series (axial counts, model breakdown, saturation curve) and Mosaic specs."""
+  ds = _registry.get_dataset(dataset)
+  return json.dumps(build_charts_payload(ds), indent=2)
 
 
 @mcp.tool()
 def ea_show_in_ui(
-    dataset: str,
-    tab: str | None = None,
-    trace_id: str | None = None,
-    turn: int | None = None,
-    compare: list[str] | None = None,
-    axial_code: str | None = None,
+  dataset: str,
+  tab: str | None = None,
+  trace_id: str | None = None,
+  turn: int | None = None,
+  compare: list[str] | None = None,
+  axial_code: str | None = None,
 ) -> str:
-    """Navigate the user's open autopsy browser tab live via SSE to a specific trace, turn, comparison, or filtered slice."""
-    payload: dict[str, Any] = {}
-    if tab:
-        payload["tab"] = tab
-    if trace_id:
-        payload["trace_id"] = trace_id
-    if turn is not None:
-        payload["turn"] = turn
-    if compare:
-        payload["compare"] = compare
-    if axial_code:
-        payload["axial_code"] = axial_code
+  """Navigate the user's open autopsy browser tab live via SSE to a specific trace, turn, comparison, or filtered slice."""
+  payload: dict[str, Any] = {}
+  if tab:
+    payload["tab"] = tab
+  if trace_id:
+    payload["trace_id"] = trace_id
+  if turn is not None:
+    payload["turn"] = turn
+  if compare:
+    payload["compare"] = compare
+  if axial_code:
+    payload["axial_code"] = axial_code
 
-    base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
-    try:
-        r = httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json=payload, headers=_api_headers(), timeout=10)
-        r.raise_for_status()
-        return r.text
-    except Exception as exc:
-        return json.dumps({"pushed": False, "note": f"No live UI server reachable at {base}: {exc}", "focus": payload})
-
-
-@mcp.tool()
-async def ea_create_chart(
-    dataset: str,
-    title: str,
-    chart_type: str = "barX",
-    x: str = "count",
-    y: str = "axial_code",
-    color: str | None = "outcome",
-    sql: str = "",
-    rows: list[dict[str, Any]] | None = None,
-    description: str = "",
-    pin: bool = False,
-) -> str:
-    """Create an interactive Mosaic chart and push it live to the UI as a draggable Dashboard card.
-
-    Three data modes:
-    1. `trace_analysis` columns (`trace_id`, `task_id`, `model`, `outcome`, `duration_s`,
-       `turn_count`, `tool_error_count`, `open_code_state`, `review_status`, `open_code`,
-       `axial_code`, `axial_slug`) with `x="count"` or `y="count"`.
-    2. Custom `sql` whose SELECT columns match `x`, `y`, and optional `color`.
-       SQL uses SQLite with a configured model or an AI function, and DataFusion otherwise.
-    3. Inline `rows` (list of dicts) — ideal for charting aggregated results from a SQLite AI-SQL
-       query (e.g. `[{"main_issue": "tool_blocker", "outcome": "fail", "count": 14}, ...]`).
-
-    When pin=False, the chart appears as a live draggable card ready to drop onto the Dashboard.
-    """
-    ds = _registry.get_dataset(dataset)
-    supplied_rows = rows is not None
-    if rows is None and sql.strip():
-        try:
-            if _settings.inference_provider or is_ai_sql(sql):
-                rows = []
-                async for batch, _ in _inference.execute_stream(
-                    query_id=f"{dataset}:chart:{uuid4().hex}",
-                    sql=sql,
-                    tables=await asyncio.to_thread(_inference.query_tables, ds, sql),
-                ):
-                    rows.extend(batch)
-            else:
-                _, rows = ds.execute_datafusion_sql(
-                    sql, inference_labels=_inference.labels_for_sql(dataset, sql)
-                )
-        except Exception as exc:
-            return json.dumps({"error": str(exc)})
-
-    has_color_field = False
-    if rows is not None:
-        inline_rows = json.loads(json.dumps(rows[:500], default=str))
-        if color and inline_rows and color in inline_rows[0]:
-            inline_rows.sort(key=lambda row: str(row.get(color, "")))
-            has_color_field = True
-        mark: dict[str, Any] = {
-            "mark": chart_type,
-            "data": inline_rows,
-            "x": x,
-            "y": y,
-            "fill": color if color and (has_color_field or color.startswith("#")) else "#c41230",
-        }
-        if supplied_rows and chart_type == "barX" and inline_rows:
-            mark["sort"] = {"y": "-x"}
-    else:
-        mark = {
-            "mark": chart_type,
-            "data": {"from": "trace_analysis"},
-            "x": {"count": None} if x == "count" else x,
-            "y": {"count": None} if y == "count" else y,
-        }
-        if color:
-            mark["fill"] = color
-            has_color_field = not color.startswith("#")
-        if chart_type == "barX" and x == "count":
-            mark["sort"] = {"y": "-x"}
-
-    plot_entries: list[dict[str, Any]] = [mark]
-    if has_color_field:
-        plot_entries.append({"legend": "color"})
-
-    spec: dict[str, Any] = {
-        "plot": plot_entries,
-        "width": 520,
-        "height": 220,
-        "marginLeft": 135 if chart_type == "barX" else 50,
-    }
-    if chart_type == "barY":
-        spec["xScale"] = "band"
-    elif chart_type == "barX":
-        spec["yScale"] = "band"
-    if color == "outcome":
-        spec["colorDomain"] = ["fail", "pass", "unknown"]
-        spec["colorRange"] = ["#c41230", "#137a45", "#8a8787"]
-
-    preview = {"title": title, "description": description, "sql": sql, "mosaic_spec": spec}
-    base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
-
-    if pin:
-        saved = await ds.save_pinned_chart(title=title, sql=sql, mosaic_spec=spec, description=description)
-        try:
-            httpx.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json={"tab": "dashboard"}, headers=_api_headers(), timeout=10)
-        except Exception:
-            pass
-        return json.dumps({"pinned": True, "chart": saved}, indent=2)
-
-    try:
-        httpx.post(
-            f"{base}/api/v1/datasets/{dataset}/ui/focus",
-            json={"tab": "dashboard", "preview_chart": preview},
-            headers=_api_headers(),
-            timeout=10,
-        )
-    except Exception:
-        pass
+  base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
+  try:
+    r = httpx.post(
+      f"{base}/api/v1/datasets/{dataset}/ui/focus", json=payload, headers=_api_headers(), timeout=10
+    )
+    r.raise_for_status()
+    return r.text
+  except Exception as exc:
     return json.dumps(
-        {
-            "pinned": False,
-            "preview_pushed": True,
-            "chart": preview,
-            "hint": "Chart is now visible in the user's Dashboard preview. Ask if they want to pin it with ea_pin_chart.",
-        },
-        indent=2,
+      {"pushed": False, "note": f"No live UI server reachable at {base}: {exc}", "focus": payload}
     )
 
 
 @mcp.tool()
-async def ea_pin_chart(
-    dataset: str,
-    title: str,
-    mosaic_spec: dict[str, Any],
-    sql: str = "",
-    description: str = "",
+async def ea_create_chart(
+  dataset: str,
+  title: str,
+  chart_type: str = "barX",
+  x: str = "count",
+  y: str = "axial_code",
+  color: str | None = "outcome",
+  sql: str = "",
+  rows: list[dict[str, Any]] | None = None,
+  description: str = "",
+  pin: bool = False,
 ) -> str:
-    """Pin an interactive Mosaic chart permanently to the dataset's Dashboard tab in LanceDB."""
-    ds = _registry.get_dataset(dataset)
-    saved = await ds.save_pinned_chart(title=title, sql=sql, mosaic_spec=mosaic_spec, description=description)
-    return json.dumps(saved, indent=2)
+  """Create an interactive Mosaic chart and push it live to the UI as a draggable Dashboard card.
+
+  Three data modes:
+  1. `trace_analysis` columns (`trace_id`, `task_id`, `model`, `outcome`, `duration_s`,
+     `turn_count`, `tool_error_count`, `open_code_state`, `review_status`, `open_code`,
+     `axial_code`, `axial_slug`) with `x="count"` or `y="count"`.
+  2. Custom `sql` whose SELECT columns match `x`, `y`, and optional `color`.
+     SQL uses SQLite with a configured model or an AI function, and DataFusion otherwise.
+  3. Inline `rows` (list of dicts) — ideal for charting aggregated results from a SQLite AI-SQL
+     query (e.g. `[{"main_issue": "tool_blocker", "outcome": "fail", "count": 14}, ...]`).
+
+  When pin=False, the chart appears as a live draggable card ready to drop onto the Dashboard.
+  """
+  ds = _registry.get_dataset(dataset)
+  supplied_rows = rows is not None
+  if rows is None and sql.strip():
+    try:
+      if _settings.inference_provider or is_ai_sql(sql):
+        rows = []
+        async for batch, _ in _inference.execute_stream(
+          query_id=f"{dataset}:chart:{uuid4().hex}",
+          sql=sql,
+          tables=await asyncio.to_thread(_inference.query_tables, ds, sql),
+        ):
+          rows.extend(batch)
+      else:
+        _, rows = ds.execute_datafusion_sql(
+          sql, inference_labels=_inference.labels_for_sql(dataset, sql)
+        )
+    except Exception as exc:
+      return json.dumps({"error": str(exc)})
+
+  has_color_field = False
+  if rows is not None:
+    inline_rows = json.loads(json.dumps(rows[:500], default=str))
+    if color and inline_rows and color in inline_rows[0]:
+      inline_rows.sort(key=lambda row: str(row.get(color, "")))
+      has_color_field = True
+    mark: dict[str, Any] = {
+      "mark": chart_type,
+      "data": inline_rows,
+      "x": x,
+      "y": y,
+      "fill": color if color and (has_color_field or color.startswith("#")) else "#c41230",
+    }
+    if supplied_rows and chart_type == "barX" and inline_rows:
+      mark["sort"] = {"y": "-x"}
+  else:
+    mark = {
+      "mark": chart_type,
+      "data": {"from": "trace_analysis"},
+      "x": {"count": None} if x == "count" else x,
+      "y": {"count": None} if y == "count" else y,
+    }
+    if color:
+      mark["fill"] = color
+      has_color_field = not color.startswith("#")
+    if chart_type == "barX" and x == "count":
+      mark["sort"] = {"y": "-x"}
+
+  plot_entries: list[dict[str, Any]] = [mark]
+  if has_color_field:
+    plot_entries.append({"legend": "color"})
+
+  spec: dict[str, Any] = {
+    "plot": plot_entries,
+    "width": 520,
+    "height": 220,
+    "marginLeft": 135 if chart_type == "barX" else 50,
+  }
+  if chart_type == "barY":
+    spec["xScale"] = "band"
+  elif chart_type == "barX":
+    spec["yScale"] = "band"
+  if color == "outcome":
+    spec["colorDomain"] = ["fail", "pass", "unknown"]
+    spec["colorRange"] = ["#c41230", "#137a45", "#8a8787"]
+
+  preview = {"title": title, "description": description, "sql": sql, "mosaic_spec": spec}
+  base = _remote_base() or f"http://{_settings.host}:{_settings.port}"
+
+  if pin:
+    saved = await ds.save_pinned_chart(
+      title=title, sql=sql, mosaic_spec=spec, description=description
+    )
+    try:
+      async with httpx.AsyncClient(headers=_api_headers(), timeout=10) as client:
+        await client.post(f"{base}/api/v1/datasets/{dataset}/ui/focus", json={"tab": "dashboard"})
+    except (httpx.HTTPError, httpx.InvalidURL):
+      logger.debug("Could not focus the dashboard", exc_info=True)
+    return json.dumps({"pinned": True, "chart": saved}, indent=2)
+
+  try:
+    async with httpx.AsyncClient(headers=_api_headers(), timeout=10) as client:
+      await client.post(
+        f"{base}/api/v1/datasets/{dataset}/ui/focus",
+        json={"tab": "dashboard", "preview_chart": preview},
+      )
+  except (httpx.HTTPError, httpx.InvalidURL):
+    logger.debug("Could not deliver the chart preview", exc_info=True)
+  return json.dumps(
+    {
+      "pinned": False,
+      "preview_pushed": True,
+      "chart": preview,
+      "hint": "Chart is now visible in the user's Dashboard preview. Ask if they want to pin it with ea_pin_chart.",
+    },
+    indent=2,
+  )
+
+
+@mcp.tool()
+async def ea_pin_chart(
+  dataset: str,
+  title: str,
+  mosaic_spec: dict[str, Any],
+  sql: str = "",
+  description: str = "",
+) -> str:
+  """Pin an interactive Mosaic chart permanently to the dataset's Dashboard tab in LanceDB."""
+  ds = _registry.get_dataset(dataset)
+  saved = await ds.save_pinned_chart(
+    title=title, sql=sql, mosaic_spec=mosaic_spec, description=description
+  )
+  return json.dumps(saved, indent=2)
 
 
 @mcp.tool()
 def ea_list_pinned_charts(dataset: str) -> str:
-    """List all charts currently pinned to the dataset's Dashboard."""
-    ds = _registry.get_dataset(dataset)
-    return json.dumps({"dataset": dataset, "pinned_charts": ds.list_pinned_charts()}, indent=2)
+  """List all charts currently pinned to the dataset's Dashboard."""
+  ds = _registry.get_dataset(dataset)
+  return json.dumps({"dataset": dataset, "pinned_charts": ds.list_pinned_charts()}, indent=2)
 
 
 def main() -> None:
-    mcp.run()
+  mcp.run()
 
 
 if __name__ == "__main__":
-    main()
+  main()
