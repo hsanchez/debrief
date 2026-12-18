@@ -303,7 +303,7 @@ export function TraceReaderView({
                 <div style={{ fontSize: 12.5 }}>
                   <button
                     className="btn-ghost mono"
-                    style={{ padding: 0, border: 0, cursor: "pointer", fontSize: 11.5, color: "var(--crimson)", marginRight: 8 }}
+                    style={{ padding: 0, border: 0, cursor: "pointer", fontSize: 11.5, color: "var(--accent)", marginRight: 8 }}
                     onClick={() => {
                       setShowAllNotes(false);
                       onOpenTrace(n.trace_id, n.turn_number || undefined);

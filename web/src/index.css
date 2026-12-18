@@ -1,18 +1,23 @@
-/* Autopsy design system */
+/* Debrief design system */
 :root {
-  --bg: #fffdfd;
+  --bg: #faf9f6;
   --surface: #ffffff;
-  --muted-surface: #fdf5f6;
-  --subtle: #f7f6f6;
-  --border: #e4e2e2;
-  --border-subtle: #f1eeee;
-  --border-strong: #cfcbcb;
+  --muted-surface: #f5f3ee;
+  --subtle: #f1f2f4;
+  --border: #e1dfda;
+  --border-subtle: #eeece8;
+  --border-strong: #cbc9c4;
 
-  --ink-em: #141414;
-  --ink-strong: #252525;
-  --ink: #3a3838;
-  --ink-muted: #626060;
-  --ink-soft: #8a8787;
+  --ink-em: #18212b;
+  --ink-strong: #293341;
+  --ink: #354151;
+  --ink-muted: #536172;
+  --ink-soft: #5e6c7d;
+
+  --accent: #2456b8;
+  --accent-hover: #1c469a;
+  --accent-soft: #eaf1ff;
+  --accent-tint: #c9d9f8;
 
   --crimson: #c41230;
   --crimson-hover: #a50f28;
@@ -49,11 +54,20 @@ body {
 }
 
 ::selection {
-  background: rgba(196, 18, 48, 0.12);
+  background: var(--accent-tint);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"] {
+  accent-color: var(--accent);
 }
 
 a {
-  color: var(--crimson);
+  color: var(--accent);
   text-decoration: none;
 }
 
@@ -97,7 +111,7 @@ a:hover {
 .brand-mark {
   font: 700 22px/1 var(--serif);
   letter-spacing: -0.04em;
-  color: var(--crimson);
+  color: var(--accent);
 }
 
 .tab-bar {
@@ -124,8 +138,8 @@ a:hover {
 }
 
 .tab-btn.active {
-  color: var(--ink-em);
-  border-bottom-color: var(--crimson);
+  color: var(--accent);
+  border-bottom-color: var(--accent);
   font-weight: 600;
 }
 
@@ -171,12 +185,23 @@ a:hover {
 }
 
 .btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.btn-danger {
   background: var(--crimson);
   border-color: var(--crimson);
   color: #fff;
 }
 
-.btn-primary:hover:not(:disabled) {
+.btn-danger:hover:not(:disabled) {
   background: var(--crimson-hover);
   border-color: var(--crimson-hover);
 }
@@ -218,7 +243,6 @@ a:hover {
 .dataset-select:focus {
   background-color: var(--subtle);
   border-color: var(--border);
-  outline: none;
 }
 
 /* Jupyter-notebook-style trace cells with left-margin notes */
@@ -257,14 +281,14 @@ a:hover {
 }
 
 .nb-add-btn:hover {
-  border-color: var(--crimson);
-  color: var(--crimson);
-  background: var(--crimson-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .nb-note-card {
   padding: 7px 9px;
-  border-left: 2px solid var(--crimson);
+  border-left: 2px solid var(--accent);
   background: var(--muted-surface);
   border-radius: 0 4px 4px 0;
   font-size: 12px;
@@ -332,9 +356,9 @@ a:hover {
 }
 
 .chip.active {
-  background: var(--crimson-soft);
-  border-color: var(--crimson-tint);
-  color: var(--crimson);
+  background: var(--accent-soft);
+  border-color: var(--accent-tint);
+  color: var(--accent);
 }
 
 .chip-static {
@@ -347,10 +371,18 @@ a:hover {
   color: var(--plum);
 }
 
-.chip-pass {
+.chip-pass,
+.chip[data-outcome="pass"] {
   background: var(--pass-soft);
   border-color: #c2e5d2;
   color: var(--pass);
+}
+
+.chip-divergence,
+.chip[data-outcome="fail"] {
+  background: var(--crimson-soft);
+  border-color: var(--crimson-tint);
+  color: var(--crimson);
 }
 
 .chip-warn {
@@ -373,8 +405,7 @@ select {
 input[type="text"]:focus,
 textarea:focus,
 select:focus {
-  outline: none;
-  border-color: var(--crimson);
+  border-color: var(--accent);
 }
 
 .filter-grid {
@@ -450,6 +481,10 @@ table.data td {
 
 table.data tbody tr:hover td {
   background: var(--muted-surface);
+}
+
+table.data tbody tr.is-selected td {
+  background: var(--accent-soft);
 }
 
 .status-dot {
@@ -567,13 +602,17 @@ table.data tbody tr:hover td {
 }
 
 .dashboard-dropzone.is-over {
-  border-color: var(--crimson);
-  background: var(--crimson-soft);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.draft-chart {
+  border-color: var(--accent);
 }
 
 .drag-card {
   cursor: grab;
-  transition: border-color 140ms, box-shadow 140ms;
+  transition: box-shadow 140ms;
 }
 
 .drag-card:active {
@@ -581,8 +620,7 @@ table.data tbody tr:hover td {
 }
 
 .drag-card:hover {
-  border-color: var(--crimson);
-  box-shadow: 0 2px 10px rgba(196, 18, 48, 0.08);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .drag-handle {
@@ -755,8 +793,8 @@ table.data tbody tr:hover td {
 }
 
 .callout.info {
-  border-left-color: var(--teal);
-  background: var(--teal-soft);
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .callout.success {

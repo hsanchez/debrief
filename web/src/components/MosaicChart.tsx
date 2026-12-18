@@ -146,13 +146,13 @@ export function MosaicChart({
             gap: 10,
             marginBottom: 10,
             padding: "5px 10px",
-            background: "var(--crimson-soft)",
-            border: "1px solid var(--crimson-tint)",
+            background: "var(--accent-soft)",
+            border: "1px solid var(--accent-tint)",
             borderRadius: 4,
             fontSize: 12,
           }}
         >
-          <span className="mono" style={{ color: "var(--crimson)" }}>
+          <span className="mono" style={{ color: "var(--accent)" }}>
             Cross-filter: {filterText}
           </span>
           <button

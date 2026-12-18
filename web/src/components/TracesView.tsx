@@ -272,7 +272,7 @@ export function TracesView({
             const dotColor =
               row.outcome === "fail" ? "#c41230" : row.outcome === "pass" ? "#137a45" : "#8a8787";
             return (
-              <tr key={row.trace_id}>
+              <tr key={row.trace_id} className={checked ? "is-selected" : undefined}>
                 <td>
                   <input
                     type="checkbox"

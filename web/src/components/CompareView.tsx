@@ -84,7 +84,7 @@ export function CompareView({
                 <span className="mono" style={{ fontWeight: 600, color: "var(--ink-em)" }}>
                   {idx === 0 ? "LEFT" : "RIGHT"} · {tr.trace_id} · {tr.model}
                 </span>
-                <span className={`chip chip-static ${tr.outcome === "pass" ? "chip-pass" : "active"}`}>
+                <span className="chip chip-static" data-outcome={tr.outcome}>
                   {(tr.outcome || "unknown").toUpperCase()}
                 </span>
               </div>

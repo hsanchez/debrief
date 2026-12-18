@@ -77,7 +77,7 @@ export function TurnBlock({
     <article className={cls} id={`turn-${turn.turn}`}>
       <div className="turn-header">
         {compareRole === "divergence-start" && (
-          <span className="chip active chip-static">DIVERGENCE STARTS HERE</span>
+          <span className="chip chip-divergence chip-static">DIVERGENCE STARTS HERE</span>
         )}
         {compareRole === "shared" && <span className="chip chip-static">shared turn</span>}
         <span className={`role-pill ${isUser ? "role-pill-user" : "role-pill-agent"}`}>

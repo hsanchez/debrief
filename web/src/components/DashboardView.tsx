@@ -468,7 +468,7 @@ export function DashboardView({
                         color: "var(--ink-muted)",
                       }}
                     >
-                      <span className="pulse-dot" style={{ background: "var(--crimson)" }} />
+                      <span className="pulse-dot" style={{ background: "var(--accent)" }} />
                       {m.status || (m.text ? "streaming…" : m.tools?.length ? "running tools…" : "thinking…")}
                     </div>
                   )}
@@ -495,7 +495,7 @@ export function DashboardView({
                     style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, marginBottom: 6 }}
                   >
                     {(sqlProgress.status === "running" || sqlProgress.status === "streaming") && (
-                      <span className="pulse-dot" style={{ background: "#137a45" }} />
+                      <span className="pulse-dot" style={{ background: "var(--accent)" }} />
                     )}
                     <strong style={{ fontSize: 11.5 }}>
                       {sqlProgress.status === "running"
@@ -569,7 +569,11 @@ export function DashboardView({
                                 ? Math.min(100, Math.round((100 * sqlProgress.rows_done) / sqlProgress.total_rows))
                                 : 15
                           }%`,
-                          background: sqlProgress.status === "error" ? "var(--crimson)" : "#137a45",
+                          background: sqlProgress.status === "error"
+                            ? "var(--crimson)"
+                            : sqlProgress.status === "done"
+                              ? "var(--pass)"
+                              : "var(--accent)",
                           transition: "width 180ms ease-out",
                         }}
                       />
@@ -659,8 +663,7 @@ export function DashboardView({
                     e.dataTransfer.setData(MIME_DRAFT_CHART, JSON.stringify({ id: draft.id }));
                     e.dataTransfer.effectAllowed = "copy";
                   }}
-                  className="filter-box drag-card"
-                  style={{ borderColor: "var(--crimson)" }}
+                  className="filter-box draft-chart drag-card"
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
                     <span className="drag-handle" title="Drag onto Dashboard">
@@ -773,12 +776,12 @@ export function DashboardView({
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {dropActive && (
-                <div className="callout" style={{ textAlign: "center", fontWeight: 500 }}>
+                <div className="callout info" style={{ textAlign: "center", fontWeight: 500 }}>
                   Drop chart to add to Dashboard
                 </div>
               )}
               {draftCharts.map((draft) => (
-                <div key={draft.id} className="filter-box" style={{ borderColor: "var(--crimson)" }}>
+                <div key={draft.id} className="filter-box draft-chart">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
                     <h4 className="serif" style={{ margin: 0, fontSize: 16, flex: 1, minWidth: 0 }}>
                       {draft.title}

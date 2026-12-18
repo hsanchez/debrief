@@ -472,7 +472,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <header className="app-header">
-        <span className="brand-mark">autopsy</span>
+        <span className="brand-mark">Debrief</span>
         <span className="soft">/</span>
         <select
           className="dataset-select"
@@ -509,7 +509,7 @@ export default function App() {
           ) : (
             <span
               className="muted"
-              title="Set AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL. For an OpenAI-compatible server, also set AUTOPSY_INFERENCE_BASE_URL. Restart Autopsy after updating the settings."
+              title="Set AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL. For an OpenAI-compatible server, also set AUTOPSY_INFERENCE_BASE_URL. Restart Debrief after updating the settings."
             >
               Model provider needed for AI analysis
             </span>
@@ -517,14 +517,9 @@ export default function App() {
         )}
         {codingBusy ? (
           <button
-            className="btn btn-sm"
+            className="btn btn-sm btn-danger"
             disabled={stoppingRun}
             onClick={() => void handleStopRun()}
-            style={{
-              background: "#c41230",
-              color: "#fff",
-              borderColor: "#c41230",
-            }}
           >
             {stoppingRun ? "Stopping…" : "Stop analysis"}
           </button>
@@ -631,15 +626,10 @@ export default function App() {
             )}
             {activeRun.status === "running" ? (
               <button
-                className="btn btn-sm"
+                className="btn btn-sm btn-danger"
                 disabled={stoppingRun}
                 onClick={() => void handleStopRun()}
-                style={{
-                  background: "#c41230",
-                  color: "#fff",
-                  borderColor: "#c41230",
-                  fontSize: 11.5,
-                }}
+                style={{ fontSize: 11.5 }}
               >
                 {stoppingRun ? "Stopping…" : "Stop"}
               </button>
@@ -688,8 +678,8 @@ export default function App() {
                     : activeRun.status === "cancelled"
                       ? "#d97706"
                       : activeRun.status === "succeeded"
-                        ? "#137a45"
-                        : "#c41230",
+                        ? "var(--pass)"
+                        : "var(--accent)",
                 transition: "width 180ms ease",
               }}
             />
@@ -863,7 +853,7 @@ export default function App() {
                         alignItems: "center",
                         gap: 6,
                         padding: "7px 9px",
-                        border: `1px solid ${codeWalk?.code === oc.raw_code ? "var(--crimson)" : "var(--border)"}`,
+                        border: `1px solid ${codeWalk?.code === oc.raw_code ? "var(--accent)" : "var(--border)"}`,
                         borderRadius: 5,
                         background: "var(--surface)",
                         minWidth: 0,
