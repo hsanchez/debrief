@@ -39,8 +39,8 @@ interface ChatMsg {
   streaming?: boolean;
 }
 
-const MIME_DRAFT_CHART = "application/x-autopsy-draft-chart";
-const MIME_SAVED_SLUG = "application/x-autopsy-saved-slug";
+const MIME_DRAFT_CHART = "application/x-debrief-draft-chart";
+const MIME_SAVED_SLUG = "application/x-debrief-saved-slug";
 
 export function DashboardView({
   dataset,

@@ -23,7 +23,7 @@ import httpx
 import pyarrow as pa
 from pydantic import ValidationError
 
-from debrief.config import Settings
+from debrief.config import Settings, default_storage_root
 
 from .contracts import (
   ExplainSummary,
@@ -282,7 +282,7 @@ class ProviderExecutor:
     self._queries: dict[str, asyncio.Task[Any]] = {}
     default_root = Path(settings.storage_uri).expanduser()
     if "://" in settings.storage_uri:
-      default_root = Path.home() / ".autopsy"
+      default_root = default_storage_root()
     cache_path = settings.inference_cache_path or default_root / "inference.sqlite3"
     self.cache_path = Path(cache_path).expanduser()
 

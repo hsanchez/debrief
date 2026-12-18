@@ -53,44 +53,38 @@ def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None
   )
 
 
+def test_default_storage_and_remote_cache_use_debrief(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setattr(Path, "home", lambda: tmp_path)
+  monkeypatch.chdir(tmp_path)
+  for setting in ("DEBRIEF_STORAGE_URI", "DEBRIEF_INFERENCE_CACHE_PATH"):
+    monkeypatch.delenv(setting, raising=False)
+
+  root = tmp_path / ".debrief"
+  assert Settings().storage_uri == str(root)
+  assert ProviderExecutor(Settings(storage_uri="s3://test/data")).cache_path == (
+    root / "inference.sqlite3"
+  )
+  assert not root.exists()
+
+
 @pytest.mark.parametrize(
-  ("environment", "dotenv", "expected"),
-  [
-    ({"AUTOPSY_INFERENCE_MODEL": "legacy-export"}, "", "legacy-export"),
-    ({"DEBRIEF_INFERENCE_MODEL": "debrief-export"}, "", "debrief-export"),
-    ({}, "AUTOPSY_INFERENCE_MODEL=legacy-file\n", "legacy-file"),
-    ({}, "DEBRIEF_INFERENCE_MODEL=debrief-file\n", "debrief-file"),
-    (
-      {"AUTOPSY_INFERENCE_MODEL": "legacy-export", "DEBRIEF_INFERENCE_MODEL": "debrief-export"},
-      "",
-      "debrief-export",
-    ),
-    (
-      {},
-      "AUTOPSY_INFERENCE_MODEL=legacy-file\nDEBRIEF_INFERENCE_MODEL=debrief-file\n",
-      "debrief-file",
-    ),
-    (
-      {"AUTOPSY_INFERENCE_MODEL": "legacy-export"},
-      "DEBRIEF_INFERENCE_MODEL=debrief-file\n",
-      "legacy-export",
-    ),
-  ],
+  ("exported_model", "expected"),
+  [(None, "model-from-dotenv"), ("model-from-shell", "model-from-shell")],
 )
-def test_settings_accept_both_prefixes(
+def test_settings_read_model_from_dotenv_and_shell(
   tmp_path: Path,
   monkeypatch: pytest.MonkeyPatch,
-  environment: dict[str, str],
-  dotenv: str,
+  exported_model: str | None,
   expected: str,
 ) -> None:
-  for prefix in ("DEBRIEF", "AUTOPSY"):
-    monkeypatch.delenv(f"{prefix}_INFERENCE_MODEL", raising=False)
-  for name, value in environment.items():
-    monkeypatch.setenv(name, value)
+  monkeypatch.delenv("DEBRIEF_INFERENCE_MODEL", raising=False)
+  if exported_model is not None:
+    monkeypatch.setenv("DEBRIEF_INFERENCE_MODEL", exported_model)
 
   env_file = tmp_path / ".env"
-  env_file.write_text(dotenv)
+  env_file.write_text("DEBRIEF_INFERENCE_MODEL=model-from-dotenv\n")
 
   class DotenvSettings(Settings):
     model_config = SettingsConfigDict(env_file=env_file)
@@ -98,17 +92,12 @@ def test_settings_accept_both_prefixes(
   assert DotenvSettings().inference_model == expected
 
 
-def test_settings_preserve_legacy_file_secrets(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  for prefix in ("DEBRIEF", "AUTOPSY"):
-    monkeypatch.delenv(f"{prefix}_API_TOKEN", raising=False)
+def test_settings_load_file_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.delenv("DEBRIEF_API_TOKEN", raising=False)
 
   class FileSecretSettings(Settings):
     model_config = SettingsConfigDict(env_file=None, secrets_dir=tmp_path)
 
-  (tmp_path / "AUTOPSY_API_TOKEN").write_text("legacy-token")
-  assert FileSecretSettings().api_token == "legacy-token"
   (tmp_path / "DEBRIEF_API_TOKEN").write_text("debrief-token")
   assert FileSecretSettings().api_token == "debrief-token"
 
@@ -1101,7 +1090,7 @@ def test_provider_api_rejects_cross_site_and_requires_remote_token(tmp_path: Pat
     )
 
   remote = settings.model_copy(update={"host": "0.0.0.0", "api_token": "test-token"})
-  with TestClient(create_app(remote), base_url="https://autopsy.example") as client:
+  with TestClient(create_app(remote), base_url="https://debrief.example") as client:
     assert client.get(path, params=params).status_code == 401
     assert (
       client.get(path, params=params, headers={"Authorization": "Bearer test-token"}).status_code
@@ -1168,16 +1157,16 @@ async def test_initial_agent_stream_disconnect_removes_mcp_config(
   stream = runner.chat_stream(store, message="Hi")
   assert (await anext(stream))["type"] == "status"
   (config_path,) = tmp_path.glob("tmp*.json")
-  server_config = json.loads(config_path.read_text())["mcpServers"]["autopsy"]
+  server_config = json.loads(config_path.read_text())["mcpServers"]["debrief"]
   if mcp_on_path:
     assert server_config["command"] == "/unused/debrief-mcp"
     assert server_config["args"] == []
   else:
     assert server_config["command"] == sys.executable
     assert server_config["args"] == ["-m", "debrief.mcp_server"]
-  for prefix in ("DEBRIEF", "AUTOPSY"):
-    assert server_config["env"][f"{prefix}_STORAGE_URI"] == str(tmp_path)
-    assert server_config["env"][f"{prefix}_INFERENCE_API_KEY"] == "test"
-    assert server_config["env"][f"{prefix}_URL"] == "http://127.0.0.1:8420"
+  assert server_config["env"]["DEBRIEF_STORAGE_URI"] == str(tmp_path)
+  assert server_config["env"]["DEBRIEF_INFERENCE_API_KEY"] == "test"
+  assert server_config["env"]["DEBRIEF_URL"] == "http://127.0.0.1:8420"
+  assert all(name.startswith("DEBRIEF_") for name in server_config["env"])
   await stream.aclose()
   assert not list(tmp_path.glob("tmp*.json"))

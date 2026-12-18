@@ -41,8 +41,6 @@ dev = ["debrief[dev,media]"]
 [project.scripts]
 debrief = "debrief.cli:app"
 debrief-mcp = "debrief.mcp_server:main"
-autopsy = "debrief.cli:app"
-autopsy-mcp = "debrief.mcp_server:main"
 
 [build-system]
 requires = ["hatchling>=1.25.0"]

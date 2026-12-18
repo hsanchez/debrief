@@ -20,9 +20,9 @@ uv run --no-sync debrief demo
 
 Development defaults to Python 3.14 and includes the media dependencies for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes.
 
-After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.autopsy`. The `autopsy` and `autopsy-mcp` commands remain available as aliases. If you import Debrief modules directly from Python, use `debrief` as the package name.
+After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.debrief`. Set `DEBRIEF_STORAGE_URI` to use a different location. If you import Debrief modules directly from Python, use `debrief` as the package name.
 
-Debrief accepts both `DEBRIEF_*` and `AUTOPSY_*` app settings in the shell and in `.env`. Shell exports take precedence over `.env`. When both names appear in the same source, `DEBRIEF_*` wins.
+Configure app settings with `DEBRIEF_*` variables in the shell or in `.env`. Shell exports take precedence over `.env`.
 
 Local dataset imports coordinate across processes with a file lock.
 
@@ -164,14 +164,14 @@ uv run --no-sync debrief serve
 
 ## Use the Claude Code Plugin
 
-Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/autopsy:ea-import`, `/autopsy:ea-code`, `/autopsy:ea-axial`, `/autopsy:ea-query`), and skills (`error-analysis`, `sqlite-ai-sql`):
+Launch Claude Code with the repository path to load the `debrief` MCP server (Model Context Protocol server), slash commands (`/debrief:ea-import`, `/debrief:ea-code`, `/debrief:ea-axial`, `/debrief:ea-query`), and skills (`error-analysis`, `sqlite-ai-sql`):
 
 ```bash
 cd /path/to/debrief
 claude --plugin-dir .
 ```
 
-The plugin reads app settings from `.env` in the directory where you start Claude Code. Export the app settings you need when starting Claude Code elsewhere. Set the viewer connection with a shell export such as `export DEBRIEF_URL=http://127.0.0.1:8420`. The legacy `AUTOPSY_URL` export also works.
+The plugin reads app settings from `.env` in the directory where you start Claude Code. Export the app settings you need when starting Claude Code elsewhere. Set the viewer connection with a shell export such as `export DEBRIEF_URL=http://127.0.0.1:8420`.
 
 Claude Code shares the local LanceDB database and pushes live charts or trace views into any open web viewer tab.
 
@@ -184,3 +184,7 @@ Every dataset view exposes `.json`, `.csv`, `.jsonl`, and `.parquet` URLs (inspi
 - `/d/{dataset}/traces/{trace_id}.json` — turns, spans, notes, open code, and axial codes
 - `/d/{dataset}/compare/{left_id}/{right_id}.json` — paired trace diff
 - `/d/{dataset}/axial-codes.json`, `/d/{dataset}/open-codes.json`, `/d/{dataset}/charts.json`, `/d/{dataset}/sql.json?sql=...`
+
+## Credits
+
+Original trace-analysis project by the [Full Stack Data Lab at Carnegie Mellon University](https://fsdatalab.github.io/).

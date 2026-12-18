@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "autopsy": {
+    "debrief": {
       "command": "uv",
       "args": ["run", "--project", "${CLAUDE_PLUGIN_ROOT}", "--locked", "--no-dev", "--isolated", "debrief-mcp"]
     }

@@ -16,9 +16,9 @@ from debrief.store import StoreRegistry
 def test_claude_plugin_manifest_valid() -> None:
   root = Path(__file__).resolve().parents[1]
   manifest = json.loads((root / ".claude-plugin" / "plugin.json").read_text())
-  assert manifest["name"] == "autopsy"
+  assert manifest["name"] == "debrief"
   assert manifest["displayName"] == "Debrief"
-  launcher = json.loads((root / ".mcp.json").read_text())["mcpServers"]["autopsy"]
+  launcher = json.loads((root / ".mcp.json").read_text())["mcpServers"]["debrief"]
   assert launcher["command"] == "uv"
   assert "${CLAUDE_PLUGIN_ROOT}" in launcher["args"]
   assert "--isolated" in launcher["args"]
@@ -27,14 +27,18 @@ def test_claude_plugin_manifest_valid() -> None:
   assert (root / "skills" / "sqlite-ai-sql" / "SKILL.md").exists()
 
 
-def test_mcp_viewer_url_accepts_both_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
-  monkeypatch.delenv("DEBRIEF_URL", raising=False)
-  monkeypatch.setenv("AUTOPSY_URL", "http://legacy.example/")
-  assert mcp_server._remote_base() == "http://legacy.example"
-  monkeypatch.setenv("DEBRIEF_URL", "  ")
-  assert mcp_server._remote_base() == "http://legacy.example"
-  monkeypatch.setenv("DEBRIEF_URL", "http://debrief.example/")
-  assert mcp_server._remote_base() == "http://debrief.example"
+@pytest.mark.parametrize(
+  ("configured_url", "expected"),
+  [(None, None), ("  ", None), (" http://debrief.example/ ", "http://debrief.example")],
+)
+def test_mcp_viewer_url(
+  monkeypatch: pytest.MonkeyPatch, configured_url: str | None, expected: str | None
+) -> None:
+  if configured_url is None:
+    monkeypatch.delenv("DEBRIEF_URL", raising=False)
+  else:
+    monkeypatch.setenv("DEBRIEF_URL", configured_url)
+  assert mcp_server._remote_base() == expected
 
 
 async def test_mcp_tools_end_to_end(
@@ -48,7 +52,6 @@ async def test_mcp_tools_end_to_end(
   monkeypatch.setattr(mcp_server, "_inference", executor)
   monkeypatch.setattr(mcp_server, "_loop", ErrorAnalysisLoop(settings, executor, EventBus()))
   monkeypatch.delenv("DEBRIEF_URL", raising=False)
-  monkeypatch.delenv("AUTOPSY_URL", raising=False)
   ds = reg.create_dataset("mcp-demo")
   await seed_demo_dataset(ds)
 

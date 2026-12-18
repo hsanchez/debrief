@@ -3,7 +3,7 @@
 Supports BOTH workflows seamlessly:
 1. Terminal Claude Code plugin (`claude --plugin-dir .`) driving the open web UI via MCP + SSE.
 2. Browser `Agent` tab delegating directly to the local `claude` CLI with full multi-turn
-   conversation history (`--resume <session_id>`) and our `autopsy` MCP tools.
+   conversation history (`--resume <session_id>`) and our `debrief` MCP tools.
 """
 
 from __future__ import annotations
@@ -278,7 +278,7 @@ class ClaudeCodeAgentRunner:
   @staticmethod
   def status() -> dict[str, Any]:
     claude_bin = shutil.which("claude")
-    mcp_bin = shutil.which("debrief-mcp") or shutil.which("autopsy-mcp")
+    mcp_bin = shutil.which("debrief-mcp")
     return {
       "claude_cli_available": bool(claude_bin),
       "claude_path": claude_bin,
@@ -307,7 +307,7 @@ class ClaudeCodeAgentRunner:
       return
 
     origin = (server_origin or f"http://{self.settings.host}:{self.settings.port}").rstrip("/")
-    mcp_bin = shutil.which("debrief-mcp") or shutil.which("autopsy-mcp")
+    mcp_bin = shutil.which("debrief-mcp")
     if mcp_bin:
       mcp_cmd = {"command": mcp_bin, "args": []}
     else:
@@ -323,15 +323,11 @@ class ClaudeCodeAgentRunner:
       mcp_settings["OPENAI_API_KEY"] = self.settings.openai_api_key
     if self.settings.inference_provider == "anthropic" and self.settings.anthropic_api_key:
       mcp_settings["ANTHROPIC_API_KEY"] = self.settings.anthropic_api_key
-    mcp_env = {
-      f"{prefix}_{name}": value
-      for name, value in mcp_settings.items()
-      for prefix in ("DEBRIEF", "AUTOPSY")
-    }
+    mcp_env = {f"DEBRIEF_{name}": value for name, value in mcp_settings.items()}
 
     mcp_config = {
       "mcpServers": {
-        "autopsy": {
+        "debrief": {
           **mcp_cmd,
           "env": mcp_env,
         }
@@ -358,7 +354,7 @@ class ClaudeCodeAgentRunner:
       "--mcp-config",
       mcp_cfg_path,
       "--allowedTools",
-      "mcp__autopsy__*",
+      "mcp__debrief__*",
     ]
     plugin_root = Path(__file__).resolve().parents[2]
     if (plugin_root / ".claude-plugin" / "plugin.json").exists():
@@ -379,7 +375,7 @@ class ClaudeCodeAgentRunner:
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "DEBRIEF_URL": origin, "AUTOPSY_URL": origin},
+        env={**os.environ, "DEBRIEF_URL": origin},
       )
       if proc.stdout is None:
         raise RuntimeError("Claude Code stdout was not captured.")
@@ -426,7 +422,7 @@ class ClaudeCodeAgentRunner:
             cb = inner.get("content_block") or {}
             cbtype = cb.get("type")
             if cbtype == "tool_use" and cb.get("name"):
-              tool_name = str(cb["name"]).replace("mcp__autopsy__", "")
+              tool_name = str(cb["name"]).removeprefix("mcp__debrief__")
               need_paragraph_break = streamed_any_delta
               last_status = f"preparing {tool_name}…"
               yield {"type": "tool", "name": tool_name}
@@ -444,7 +440,7 @@ class ClaudeCodeAgentRunner:
             if not isinstance(blk, dict):
               continue
             if blk.get("type") == "tool_use" and blk.get("name"):
-              tool_name = str(blk["name"]).replace("mcp__autopsy__", "")
+              tool_name = str(blk["name"]).removeprefix("mcp__debrief__")
               inp = blk.get("input")
               sql = inp.get("sql") if isinstance(inp, dict) else None
               if isinstance(sql, str) and sql.strip():

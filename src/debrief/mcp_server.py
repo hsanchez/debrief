@@ -32,7 +32,7 @@ from debrief.store import StoreRegistry
 
 logger = logging.getLogger(__name__)
 
-mcp = _MCPServer("autopsy")
+mcp = _MCPServer("debrief")
 
 _settings = get_settings()
 _registry = StoreRegistry(_settings.storage_uri)
@@ -42,11 +42,7 @@ _loop = ErrorAnalysisLoop(_settings, _inference, _bus)
 
 
 def _remote_base() -> str | None:
-  for name in ("DEBRIEF_URL", "AUTOPSY_URL"):
-    url = os.environ.get(name, "").strip().rstrip("/")
-    if url:
-      return url
-  return None
+  return os.environ.get("DEBRIEF_URL", "").strip().rstrip("/") or None
 
 
 def _api_headers() -> dict[str, str]:

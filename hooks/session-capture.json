@@ -1,5 +1,5 @@
 {
-  "description": "Opt-in Claude Code SessionEnd hook that batch-imports finished session JSONL logs into a local autopsy dataset.",
+  "description": "Opt-in Claude Code SessionEnd hook that batch-imports finished session JSONL logs into a local Debrief dataset.",
   "hooks": {
     "SessionEnd": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "autopsy import \"$CLAUDE_TRANSCRIPT_PATH\" --dataset claude-sessions --format claude_code >/dev/null 2>&1 || true"
+            "command": "debrief import \"$CLAUDE_TRANSCRIPT_PATH\" --dataset claude-sessions --format claude_code >/dev/null 2>&1 || true"
           }
         ]
       }
