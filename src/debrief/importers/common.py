@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from autopsy.store import utc_now
+from debrief.store import utc_now
 
 _SECRET_PATTERNS = [
   re.compile(r"\b(sk-[a-zA-Z0-9_-]{20,})\b"),

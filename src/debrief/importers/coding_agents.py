@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from autopsy.importers.common import RawSpan, RawTrace
+from debrief.importers.common import RawSpan, RawTrace
 
 
 def _as_str(val: Any) -> str:

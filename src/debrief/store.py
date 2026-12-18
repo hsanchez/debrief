@@ -1,4 +1,4 @@
-"""LanceDB + Apache DataFusion storage layer for autopsy."""
+"""LanceDB + Apache DataFusion storage layer for Debrief."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import pyarrow.compute as pc
 from filelock import FileLock
 from lancedb.table import Table
 
-from autopsy.schemas import (
+from debrief.schemas import (
   ANNOTATIONS_SCHEMA,
   AXIAL_CODES_SCHEMA,
   CODES_SCHEMA,

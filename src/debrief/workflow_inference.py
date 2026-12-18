@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, Literal
 
-from autopsy.ai_sql.contracts import Evaluate, InferenceError, InvalidModelOutputError, ModelOutput
+from debrief.ai_sql.contracts import Evaluate, InferenceError, InvalidModelOutputError, ModelOutput
 
 
 class AxialDecision(ModelOutput):

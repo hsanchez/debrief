@@ -5,12 +5,12 @@ import json
 import zipfile
 from pathlib import Path
 
-from autopsy.importers import (
+from debrief.importers import (
   import_text_into_store,
   import_zip_bytes_into_store,
   parse_text_payload,
 )
-from autopsy.store import DatasetStore
+from debrief.store import DatasetStore
 
 
 def test_claude_code_importer_and_secret_scrubbing(tmp_path: Path) -> None:

@@ -15,18 +15,18 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic_settings import SettingsConfigDict
 
-from autopsy import agent, mcp_server
-from autopsy.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
-from autopsy.ai_sql.contracts import ModelOutput
-from autopsy.ai_sql.inference import ModelProvider
-from autopsy.ai_sql.operators import Classification, Completion
-from autopsy.config import Settings
-from autopsy.demo_data import seed_demo_dataset
-from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.loop import ErrorAnalysisLoop, EventBus
-from autopsy.server import create_app
-from autopsy.store import DatasetStore, StoreRegistry
-from autopsy.workflow_inference import (
+from debrief import agent, mcp_server
+from debrief.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
+from debrief.ai_sql.contracts import ModelOutput
+from debrief.ai_sql.inference import ModelProvider
+from debrief.ai_sql.operators import Classification, Completion
+from debrief.config import Settings
+from debrief.demo_data import seed_demo_dataset
+from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
+from debrief.loop import ErrorAnalysisLoop, EventBus
+from debrief.server import create_app
+from debrief.store import DatasetStore, StoreRegistry
+from debrief.workflow_inference import (
   AxialDecision,
   ComparisonResult,
   HandoffReview,
@@ -42,11 +42,11 @@ def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None
       "-c",
       "import os, sys\n"
       "os.environ['DEBRIEF_STORAGE_URI'] = sys.argv[1]\n"
-      "for name in ('quail', '_quail_native', 'modal', 'autopsy.quail_exec'):\n"
+      "for name in ('quail', '_quail_native', 'modal', 'debrief.quail_exec'):\n"
       "    sys.modules[name] = None\n"
-      "from autopsy.cli import app\n"
-      "from autopsy.mcp_server import mcp\n"
-      "from autopsy.server import create_app\n",
+      "from debrief.cli import app\n"
+      "from debrief.mcp_server import mcp\n"
+      "from debrief.server import create_app\n",
       str(tmp_path),
     ],
     check=True,
@@ -1148,8 +1148,9 @@ async def test_ad_hoc_evaluation_budget_and_chart_failure(
   assert calls == 1
 
 
+@pytest.mark.parametrize("mcp_on_path", [True, False])
 async def test_initial_agent_stream_disconnect_removes_mcp_config(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mcp_on_path: bool
 ) -> None:
   settings = Settings(
     storage_uri=str(tmp_path), inference_provider="openai", inference_api_key="test"
@@ -1158,14 +1159,22 @@ async def test_initial_agent_stream_disconnect_removes_mcp_config(
   runner = agent.ClaudeCodeAgentRunner(
     settings, ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
   )
-  monkeypatch.setattr(agent.shutil, "which", lambda command: f"/unused/{command}")
+  executables = {"claude": "/unused/claude"}
+  if mcp_on_path:
+    executables["debrief-mcp"] = "/unused/debrief-mcp"
+  monkeypatch.setattr(agent.shutil, "which", executables.get)
   monkeypatch.setattr(agent.tempfile, "tempdir", str(tmp_path))
 
   stream = runner.chat_stream(store, message="Hi")
   assert (await anext(stream))["type"] == "status"
   (config_path,) = tmp_path.glob("tmp*.json")
   server_config = json.loads(config_path.read_text())["mcpServers"]["autopsy"]
-  assert server_config["command"] == "/unused/debrief-mcp"
+  if mcp_on_path:
+    assert server_config["command"] == "/unused/debrief-mcp"
+    assert server_config["args"] == []
+  else:
+    assert server_config["command"] == sys.executable
+    assert server_config["args"] == ["-m", "debrief.mcp_server"]
   for prefix in ("DEBRIEF", "AUTOPSY"):
     assert server_config["env"][f"{prefix}_STORAGE_URI"] == str(tmp_path)
     assert server_config["env"][f"{prefix}_INFERENCE_API_KEY"] == "test"

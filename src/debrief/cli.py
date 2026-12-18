@@ -13,12 +13,12 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
-from autopsy import dtap, resolvebench, taubench, wildclaw
-from autopsy.config import get_settings
-from autopsy.demo_data import seed_demo_dataset
-from autopsy.importers import import_path_into_store
-from autopsy.server import create_app
-from autopsy.store import StoreRegistry
+from debrief import dtap, resolvebench, taubench, wildclaw
+from debrief.config import get_settings
+from debrief.demo_data import seed_demo_dataset
+from debrief.importers import import_path_into_store
+from debrief.server import create_app
+from debrief.store import StoreRegistry
 
 app = typer.Typer(
   name="debrief",
@@ -275,7 +275,7 @@ def push_cmd(
 def mcp() -> None:
   """Run the Debrief MCP server over stdio (used by the Claude Code plugin)."""
   # The MCP server initializes storage when it loads.
-  import_module("autopsy.mcp_server").main()
+  import_module("debrief.mcp_server").main()
 
 
 if __name__ == "__main__":

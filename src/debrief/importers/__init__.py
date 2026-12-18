@@ -8,18 +8,18 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from autopsy.importers.claude_code import parse_claude_code_jsonl
-from autopsy.importers.coding_agents import (
+from debrief.importers.claude_code import parse_claude_code_jsonl
+from debrief.importers.coding_agents import (
   parse_antigravity,
   parse_codex_jsonl,
   parse_cursor_jsonl,
   parse_cursor_transcript_text,
 )
-from autopsy.importers.common import RawTrace, normalize_raw_trace
-from autopsy.importers.formats import parse_braintrust, parse_generic_jsonl, parse_langfuse
-from autopsy.importers.openclaw import parse_openclaw_jsonl
-from autopsy.importers.otlp import parse_otlp_json
-from autopsy.store import DatasetStore
+from debrief.importers.common import RawTrace, normalize_raw_trace
+from debrief.importers.formats import parse_braintrust, parse_generic_jsonl, parse_langfuse
+from debrief.importers.openclaw import parse_openclaw_jsonl
+from debrief.importers.otlp import parse_otlp_json
+from debrief.store import DatasetStore
 
 
 def detect_format(payload: Any) -> str:

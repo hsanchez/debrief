@@ -1,4 +1,4 @@
-"""FastAPI server for autopsy: Datasette-style .json/.csv/.jsonl/.parquet URLs + SSE + SPA."""
+"""FastAPI server for Debrief: Datasette-style .json/.csv/.jsonl/.parquet URLs + SSE + SPA."""
 
 from __future__ import annotations
 
@@ -22,21 +22,21 @@ from filelock import Timeout as FileLockTimeout
 from sse_starlette.sse import EventSourceResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
-from autopsy.agent import (
+from debrief.agent import (
   ClaudeCodeAgentRunner,
   build_charts_payload,
   propose_axial_codes_with_agent,
 )
-from autopsy.ai_sql.contracts import InferenceError, InferenceUnavailableError, SQLiteQueryError
-from autopsy.ai_sql.inference import ProviderExecutor
-from autopsy.ai_sql.multimodal import encode_blob_rows
-from autopsy.ai_sql.sqlite import is_ai_sql
-from autopsy.config import Settings, get_settings
-from autopsy.demo_data import seed_demo_dataset
-from autopsy.importers import import_text_into_store, import_zip_bytes_into_store
-from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.mosaic import MosaicDuckDBPool
-from autopsy.schemas import (
+from debrief.ai_sql.contracts import InferenceError, InferenceUnavailableError, SQLiteQueryError
+from debrief.ai_sql.inference import ProviderExecutor
+from debrief.ai_sql.multimodal import encode_blob_rows
+from debrief.ai_sql.sqlite import is_ai_sql
+from debrief.config import Settings, get_settings
+from debrief.demo_data import seed_demo_dataset
+from debrief.importers import import_text_into_store, import_zip_bytes_into_store
+from debrief.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
+from debrief.mosaic import MosaicDuckDBPool
+from debrief.schemas import (
   AgentChatRequest,
   ClassificationRequest,
   CreateAnnotationRequest,
@@ -52,8 +52,8 @@ from autopsy.schemas import (
   UpdateAnnotationRequest,
   UpdateAxialCodeRequest,
 )
-from autopsy.store import StoreRegistry
-from autopsy.wildclaw import import_wildclawbench
+from debrief.store import StoreRegistry
+from debrief.wildclaw import import_wildclawbench
 
 logger = logging.getLogger(__name__)
 

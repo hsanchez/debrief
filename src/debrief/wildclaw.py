@@ -6,9 +6,9 @@ from typing import Any
 
 import httpx
 
-from autopsy.importers.common import normalize_raw_trace
-from autopsy.importers.openclaw import parse_openclaw_jsonl
-from autopsy.store import DatasetStore
+from debrief.importers.common import normalize_raw_trace
+from debrief.importers.openclaw import parse_openclaw_jsonl
+from debrief.store import DatasetStore
 
 HF_BASE = "https://huggingface.co/datasets/internlm/WildClawBench-Trajectories/resolve/main"
 

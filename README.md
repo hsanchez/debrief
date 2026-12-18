@@ -20,7 +20,7 @@ uv run --no-sync debrief demo
 
 Development defaults to Python 3.14 and includes the media dependencies for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes.
 
-After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.autopsy`. The `autopsy` and `autopsy-mcp` commands remain available as aliases.
+After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.autopsy`. The `autopsy` and `autopsy-mcp` commands remain available as aliases. If you import Debrief modules directly from Python, use `debrief` as the package name.
 
 Debrief accepts both `DEBRIEF_*` and `AUTOPSY_*` app settings in the shell and in `.env`. Shell exports take precedence over `.env`. When both names appear in the same source, `DEBRIEF_*` wins.
 

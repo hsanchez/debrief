@@ -14,14 +14,14 @@ import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
-from autopsy.ai_sql import InvalidModelOutputError, ProviderExecutor, media
-from autopsy.ai_sql.contracts import Evaluate, MapHandler, ModelOutput
-from autopsy.ai_sql.extraction import ExtractedAnswer, Extraction
-from autopsy.ai_sql.inference import ModelProvider
-from autopsy.ai_sql.operators import Completion
-from autopsy.ai_sql.sqlite import SQLiteQueryError
-from autopsy.config import Settings
-from autopsy.server import create_app
+from debrief.ai_sql import InvalidModelOutputError, ProviderExecutor, media
+from debrief.ai_sql.contracts import Evaluate, MapHandler, ModelOutput
+from debrief.ai_sql.extraction import ExtractedAnswer, Extraction
+from debrief.ai_sql.inference import ModelProvider
+from debrief.ai_sql.operators import Completion
+from debrief.ai_sql.sqlite import SQLiteQueryError
+from debrief.config import Settings
+from debrief.server import create_app
 
 
 async def run_sql(

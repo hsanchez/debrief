@@ -43,7 +43,7 @@ def parse_ai_open_code_text(text: str, default_turn: int = 0) -> tuple[str, int,
 def normalize_open_code_row(
   row: dict[str, Any], row_lookup: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
-  """Normalize a raw AI-SQL row (AI.MAP / AI.CLASSIFY) into autopsy's open-code schema."""
+  """Normalize a raw AI-SQL row (AI.MAP / AI.CLASSIFY) into Debrief's open-code schema."""
   if "state" in row and "raw_code" in row:
     return row
 

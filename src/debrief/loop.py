@@ -16,14 +16,14 @@ from typing import Any
 
 import pyarrow as pa
 
-from autopsy.ai_sql.contracts import MapHandler
-from autopsy.ai_sql.inference import ProviderExecutor
-from autopsy.ai_sql.sqlite import query_batches
-from autopsy.config import Settings
-from autopsy.importers.common import render_behavior_turn
-from autopsy.query_execution import AXIAL_TRACE_GAP, normalize_batch
-from autopsy.store import DatasetStore, utc_now
-from autopsy.workflow_inference import (
+from debrief.ai_sql.contracts import MapHandler
+from debrief.ai_sql.inference import ProviderExecutor
+from debrief.ai_sql.sqlite import query_batches
+from debrief.config import Settings
+from debrief.importers.common import render_behavior_turn
+from debrief.query_execution import AXIAL_TRACE_GAP, normalize_batch
+from debrief.store import DatasetStore, utc_now
+from debrief.workflow_inference import (
   compare_traces,
   match_axial_code,
   review_handoff,

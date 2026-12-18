@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from autopsy.importers.common import RawSpan, RawTrace
+from debrief.importers.common import RawSpan, RawTrace
 
 
 def _join_content_text(content: Any) -> str:

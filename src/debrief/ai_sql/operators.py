@@ -1,4 +1,4 @@
-"""The registry and generic handlers for Autopsy's SQL operators."""
+"""The registry and generic handlers for Debrief's SQL operators."""
 
 from __future__ import annotations
 

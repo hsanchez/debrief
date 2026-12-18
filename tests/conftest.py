@@ -6,11 +6,11 @@ from typing import Any
 import httpx
 import pytest
 
-from autopsy.ai_sql.contracts import ModelOutput
-from autopsy.ai_sql.inference import ModelProvider
-from autopsy.ai_sql.operators import Classification, Completion, Decision
-from autopsy.config import Settings
-from autopsy.workflow_inference import AxialDecision, ComparisonResult
+from debrief.ai_sql.contracts import ModelOutput
+from debrief.ai_sql.inference import ModelProvider
+from debrief.ai_sql.operators import Classification, Completion, Decision
+from debrief.config import Settings
+from debrief.workflow_inference import AxialDecision, ComparisonResult
 
 
 @pytest.fixture

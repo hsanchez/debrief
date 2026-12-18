@@ -14,8 +14,8 @@ from typing import Any
 
 import httpx
 
-from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.store import DatasetStore
+from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
+from debrief.store import DatasetStore
 
 HF_DATASET_API = "https://huggingface.co/api/datasets/AI-Secure/DTap-Bench-Agent-Trajectories"
 HF_RESOLVE_BASE = (

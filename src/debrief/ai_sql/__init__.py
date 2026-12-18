@@ -1,4 +1,4 @@
-"""Autopsy's SQLite-backed AI-SQL execution interface."""
+"""Debrief's SQLite-backed AI-SQL execution interface."""
 
 from .contracts import (
   ExplainSummary,

@@ -7,7 +7,7 @@ from typing import NoReturn
 import pyarrow as pa
 import pytest
 
-from autopsy.ai_sql.sqlite import SQLiteQueryError, query_batches, translate_sql
+from debrief.ai_sql.sqlite import SQLiteQueryError, query_batches, translate_sql
 
 
 def test_sqlite_join_filter_group_by_and_label_descriptions() -> None:
@@ -85,6 +85,6 @@ def test_sqlite_query_deadline_and_duplicate_columns() -> None:
 
 
 def test_sqlite_bounds_result_size(monkeypatch: pytest.MonkeyPatch) -> None:
-  monkeypatch.setattr("autopsy.ai_sql.sqlite.MAX_SQL_RESULT_ROWS", 1)
+  monkeypatch.setattr("debrief.ai_sql.sqlite.MAX_SQL_RESULT_ROWS", 1)
   with pytest.raises(SQLiteQueryError, match="results exceed the size limit"):
     list(query_batches("SELECT 1 AS value UNION ALL SELECT 2", {}, deadline=time.monotonic() + 3))

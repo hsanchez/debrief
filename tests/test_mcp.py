@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from autopsy import mcp_server
-from autopsy.ai_sql import ProviderExecutor
-from autopsy.config import Settings
-from autopsy.demo_data import seed_demo_dataset
-from autopsy.loop import ErrorAnalysisLoop, EventBus
-from autopsy.store import StoreRegistry
+from debrief import mcp_server
+from debrief.ai_sql import ProviderExecutor
+from debrief.config import Settings
+from debrief.demo_data import seed_demo_dataset
+from debrief.loop import ErrorAnalysisLoop, EventBus
+from debrief.store import StoreRegistry
 
 
 def test_claude_plugin_manifest_valid() -> None:

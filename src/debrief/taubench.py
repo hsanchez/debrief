@@ -13,8 +13,8 @@ from typing import Any
 
 import httpx
 
-from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.store import DatasetStore
+from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
+from debrief.store import DatasetStore
 
 HF_REPOS: dict[str, str] = {
   "tau2-bench": "AgentSuite/tau2-bench-trajectories",

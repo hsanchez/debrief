@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from autopsy.importers.common import RawSpan, RawTrace
+from debrief.importers.common import RawSpan, RawTrace
 
 
 def _attrs_to_dict(raw_attrs: Any) -> dict[str, Any]:

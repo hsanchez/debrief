@@ -16,12 +16,12 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from lancedb.table import Table
 
-from autopsy import store as storage
-from autopsy.config import Settings
-from autopsy.importers import import_text_into_store
-from autopsy.mosaic import MosaicDuckDBPool
-from autopsy.server import create_app
-from autopsy.store import DatasetStore
+from debrief import store as storage
+from debrief.config import Settings
+from debrief.importers import import_text_into_store
+from debrief.mosaic import MosaicDuckDBPool
+from debrief.server import create_app
+from debrief.store import DatasetStore
 
 
 def test_datasette_endpoints_and_agent_panel(tmp_path: Path) -> None:

@@ -13,15 +13,16 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from autopsy.config import Settings
-from autopsy.loop import ErrorAnalysisLoop
-from autopsy.mosaic import build_mosaic_specs
-from autopsy.store import DatasetStore
+from debrief.config import Settings
+from debrief.loop import ErrorAnalysisLoop
+from debrief.mosaic import build_mosaic_specs
+from debrief.store import DatasetStore
 
 
 def _charts_from_tool_results(content: Any) -> list[dict[str, Any]]:
@@ -310,7 +311,7 @@ class ClaudeCodeAgentRunner:
     if mcp_bin:
       mcp_cmd = {"command": mcp_bin, "args": []}
     else:
-      mcp_cmd = {"command": "python3", "args": ["-m", "autopsy.mcp_server"]}
+      mcp_cmd = {"command": sys.executable, "args": ["-m", "debrief.mcp_server"]}
 
     mcp_settings = {"STORAGE_URI": self.settings.storage_uri, "URL": origin}
     if self.settings.api_token:

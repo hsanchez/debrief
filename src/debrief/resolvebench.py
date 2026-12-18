@@ -13,8 +13,8 @@ from typing import Any
 import httpx
 import pyarrow.parquet as pq
 
-from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.store import DatasetStore
+from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
+from debrief.store import DatasetStore
 
 RESOLVEBENCH_PARQUET_URL = (
   "https://huggingface.co/datasets/Hubble42/ResolveBench/resolve/main/resolvebench_runs.parquet"

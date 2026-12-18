@@ -39,17 +39,17 @@ dev = [
 dev = ["autopsy[dev,media]"]
 
 [project.scripts]
-debrief = "autopsy.cli:app"
-debrief-mcp = "autopsy.mcp_server:main"
-autopsy = "autopsy.cli:app"
-autopsy-mcp = "autopsy.mcp_server:main"
+debrief = "debrief.cli:app"
+debrief-mcp = "debrief.mcp_server:main"
+autopsy = "debrief.cli:app"
+autopsy-mcp = "debrief.mcp_server:main"
 
 [build-system]
 requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/autopsy"]
+packages = ["src/debrief"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

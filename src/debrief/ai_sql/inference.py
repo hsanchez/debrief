@@ -23,7 +23,7 @@ import httpx
 import pyarrow as pa
 from pydantic import ValidationError
 
-from autopsy.config import Settings
+from debrief.config import Settings
 
 from .contracts import (
   ExplainSummary,
@@ -39,8 +39,8 @@ from .operators import SQL_OPERATORS, Completion
 from .sqlite import query_batches, strip_table_prefixes
 
 if TYPE_CHECKING:
-  from autopsy.schemas import ClassificationRequest
-  from autopsy.store import DatasetStore
+  from debrief.schemas import ClassificationRequest
+  from debrief.store import DatasetStore
 
 
 def _user_content(

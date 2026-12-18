@@ -20,15 +20,15 @@ try:
 except ImportError:
   _MCPServer = getattr(import_module("mcp.server.fastmcp"), "FastMCP")
 
-from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
-from autopsy.ai_sql.inference import ProviderExecutor
-from autopsy.ai_sql.multimodal import encode_blob_rows
-from autopsy.ai_sql.sqlite import is_ai_sql
-from autopsy.config import get_settings
-from autopsy.importers import import_path_into_store
-from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.schemas import ClassificationRequest
-from autopsy.store import StoreRegistry
+from debrief.agent import build_charts_payload, propose_axial_codes_with_agent
+from debrief.ai_sql.inference import ProviderExecutor
+from debrief.ai_sql.multimodal import encode_blob_rows
+from debrief.ai_sql.sqlite import is_ai_sql
+from debrief.config import get_settings
+from debrief.importers import import_path_into_store
+from debrief.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
+from debrief.schemas import ClassificationRequest
+from debrief.store import StoreRegistry
 
 logger = logging.getLogger(__name__)
 

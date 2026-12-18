@@ -1,11 +1,11 @@
-"""Realistic 60-trace SWE-bench-style multi-turn demo dataset for `autopsy demo` and testing."""
+"""Realistic 60-trace SWE-bench-style multi-turn demo dataset for `debrief demo` and testing."""
 
 import asyncio
 import json
 from typing import Any
 
-from autopsy.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from autopsy.store import DatasetStore
+from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
+from debrief.store import DatasetStore
 
 _EXTRA_TASKS: list[tuple[str, str, str, str]] = [
   (
