@@ -1,5 +1,5 @@
 [project]
-name = "autopsy"
+name = "debrief"
 version = "0.1.0"
 description = "Command-line tool, local web viewer, and Claude Code plugin for finding failure patterns in LLM and agent traces"
 readme = "README.md"
@@ -36,7 +36,7 @@ dev = [
 ]
 
 [dependency-groups]
-dev = ["autopsy[dev,media]"]
+dev = ["debrief[dev,media]"]
 
 [project.scripts]
 debrief = "debrief.cli:app"
