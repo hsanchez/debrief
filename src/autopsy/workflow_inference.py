@@ -19,7 +19,7 @@ class ComparisonResult(ModelOutput):
   response_errors = {
     "truncated": (
       "Semantic comparison reached its output limit. "
-      "Increase AUTOPSY_INFERENCE_COMPARISON_MAX_TOKENS and retry."
+      "Increase DEBRIEF_INFERENCE_COMPARISON_MAX_TOKENS and retry."
     ),
     "incomplete": "The provider stopped before completing the semantic comparison.",
     "invalid": "Semantic comparison did not return a valid divergence turn and explanation.",

@@ -1,6 +1,6 @@
-# autopsy
+# Debrief
 
-`autopsy` helps you find failure patterns in LLM agent traces. Read failed traces and write notes on individual turns. Autopsy uses those notes to label similar traces with open codes and group them into broader failure categories called axial codes. Use a hosted or local model for analysis and chat with Claude Code to create interactive Mosaic charts.
+Debrief helps you find failure patterns in LLM agent traces. Read failed traces and write notes on individual turns. Debrief uses those notes to label similar traces with open codes and group them into broader failure categories called axial codes. Use a hosted or local model for analysis and chat with Claude Code to create interactive Mosaic charts.
 
 ![Traces table with turn sparklines, open codes, and axial code filters](assets/traces.png)
 
@@ -9,30 +9,34 @@
 You need Python 3.12–3.14, [`uv`](https://docs.astral.sh/uv/), and Node.js 18+. Clone the repository, install dependencies, build the web viewer, and run the demo:
 
 ```bash
-git clone https://github.com/ai-evals-course/autopsy.git
-cd autopsy
+git clone https://github.com/hsanchez/debrief.git
+cd debrief
 uv sync
 cd web && npm install && npm run build && cd ..
-uv run --no-sync autopsy demo
+uv run --no-sync debrief demo
 ```
 
-`autopsy demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
+`debrief demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
 
 Development defaults to Python 3.14 and includes the media dependencies for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes.
 
+After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.autopsy`. The `autopsy` and `autopsy-mcp` commands remain available as aliases.
+
+Debrief accepts both `DEBRIEF_*` and `AUTOPSY_*` app settings in the shell and in `.env`. Shell exports take precedence over `.env`. When both names appear in the same source, `DEBRIEF_*` wins.
+
 Local dataset imports coordinate across processes with a file lock.
 
-Run one Autopsy writer process per remote dataset. CLI clients can submit concurrent uploads to that writer with `autopsy push`. Add cross-process write coordination before deploying multiple writer replicas or allowing independent `autopsy import` processes to write directly to the same remote dataset. See [ADR 001](docs/decisions/001-single-writer-remote-imports.md).
+Run one Debrief writer process per remote dataset. CLI clients can submit concurrent uploads to that writer with `debrief push`. Add cross-process write coordination before deploying multiple writer replicas or allowing independent `debrief import` processes to write directly to the same remote dataset. See [ADR 001](docs/decisions/001-single-writer-remote-imports.md).
 
 ## Configure model inference
 
 If upgrading from Quail or Modal, use the provider settings below to replace your old connection settings.
 You can remove the old `quail_connection.json` from the storage directory when you finish retiring that connection.
 
-Set `AUTOPSY_INFERENCE_PROVIDER` and `AUTOPSY_INFERENCE_MODEL` before launching Autopsy.
-SQLite runs Autopsy's AI-SQL with the configured model for open coding, axial coding, and semantic comparison. Existing
-datasets use the same LanceDB tables, and Autopsy reuses validated model outputs
-from `inference.sqlite3` in the storage directory. Set `AUTOPSY_INFERENCE_CACHE_PATH`
+Set `DEBRIEF_INFERENCE_PROVIDER` and `DEBRIEF_INFERENCE_MODEL` before launching Debrief.
+SQLite runs Debrief's AI-SQL with the configured model for open coding, axial coding, and semantic comparison. Existing
+datasets use the same LanceDB tables, and Debrief reuses validated model outputs
+from `inference.sqlite3` in the storage directory. Set `DEBRIEF_INFERENCE_CACHE_PATH`
 to choose another location. This file stores cached answers and saved classifications.
 Deleting it deletes both. Newly created files are private to the process user.
 
@@ -40,12 +44,12 @@ Deleting it deletes both. Newly created files are private to the process user.
 | --- | --- |
 | `openai` | Set `OPENAI_API_KEY` and select a model that supports structured outputs. |
 | `anthropic` | Set `ANTHROPIC_API_KEY` and select a model that supports structured outputs. |
-| `vertex` | Run `uv sync --extra vertex`, configure Application Default Credentials, and set `AUTOPSY_INFERENCE_VERTEX_PROJECT` and `AUTOPSY_INFERENCE_VERTEX_LOCATION` (default `global`). |
-| `openai-compatible` | Set `AUTOPSY_INFERENCE_BASE_URL` to the API base, such as `http://localhost:11434/v1` for Ollama. Set `AUTOPSY_INFERENCE_API_KEY` if required. Set `AUTOPSY_INFERENCE_JSON_MODE=true` for endpoints that support JSON mode without structured outputs. |
+| `vertex` | Run `uv sync --extra vertex`, configure Application Default Credentials, and set `DEBRIEF_INFERENCE_VERTEX_PROJECT` and `DEBRIEF_INFERENCE_VERTEX_LOCATION` (default `global`). |
+| `openai-compatible` | Set `DEBRIEF_INFERENCE_BASE_URL` to the API base, such as `http://localhost:11434/v1` for Ollama. Set `DEBRIEF_INFERENCE_API_KEY` if required. Set `DEBRIEF_INFERENCE_JSON_MODE=true` for endpoints that support JSON mode without structured outputs. |
 
-Set `AUTOPSY_INFERENCE_COMPARISON_MAX_TOKENS` to adjust the output budget for SQLite-backed semantic comparisons (96 by default).
+Set `DEBRIEF_INFERENCE_COMPARISON_MAX_TOKENS` to adjust the output budget for SQLite-backed semantic comparisons (96 by default).
 
-For short traces that span multiple windows and receive no open code, SQLite-backed open coding also checks whether the agent postponed a request for information already in the trace. This second pass adds one model evaluation per eligible trace, uses at most 180 output tokens and requires `AUTOPSY_INFERENCE_MAX_TOKENS` to be at least 128.
+For short traces that span multiple windows and receive no open code, SQLite-backed open coding also checks whether the agent postponed a request for information already in the trace. This second pass adds one model evaluation per eligible trace, uses at most 180 output tokens and requires `DEBRIEF_INFERENCE_MAX_TOKENS` to be at least 128.
 
 SQLite-backed open coding runs one extra model review for eligible short uncoded traces with a recorded human transfer attempt, including single-window traces. It assesses the behavior leading up to the first transfer attempt with a budget of up to 96 output tokens. Inconclusive reviews appear separately in the trace filters. A failed operation counts as an open code when the record shows an avoidable error in how the agent handled it.
 
@@ -59,11 +63,11 @@ With a model provider configured, use the SQL API or `ea_run_sql` for ordinary S
 The SQL functions call the configured model as needed and cache validated answers.
 A dry run returns SQLite's query plan without running inference.
 Ad hoc SQL has a 120-second time limit and a ceiling of 500 AI evaluations, including cached
-answers. Override these with `AUTOPSY_INFERENCE_SQL_TIMEOUT_S` and
-`AUTOPSY_INFERENCE_SQL_AI_LIMIT`. Alias duplicate column names in join results.
+answers. Override these with `DEBRIEF_INFERENCE_SQL_TIMEOUT_S` and
+`DEBRIEF_INFERENCE_SQL_AI_LIMIT`. Alias duplicate column names in join results.
 
 Provider HTTP requests are same-origin in the browser. For a non-loopback bind, set
-`AUTOPSY_API_TOKEN` and send it as a Bearer token. For remote access to the web UI,
+`DEBRIEF_API_TOKEN` and send it as a Bearer token. For remote access to the web UI,
 use a reverse proxy that authenticates users and adds the token to upstream API requests.
 Setting the token also requires it on loopback HTTP requests.
 
@@ -128,7 +132,7 @@ GROUP BY label
 ```
 
 Trace browsing, imports, notes, charts, and ordinary DataFusion SQL remain available
-without a configured model. Use `autopsy serve --model <name>` to override the configured
+without a configured model. Use `debrief serve --model <name>` to override the configured
 model for a run.
 
 ## Workflow
@@ -141,7 +145,7 @@ model for a run.
 
 ![Side-by-side compare view showing shared turns and the first divergent turn](assets/compare.png)
 
-3. **Run open coding and axial coding.** `autopsy` uses your notes to guide model judgments over 4-turn windows and hides grader labels (pass or fail) from the LLM. Review the generated open codes, group open codes into axial codes, and filter traces by axial code, model, or turn count.
+3. **Run open coding and axial coding.** Debrief uses your notes to guide model judgments over 4-turn windows and hides grader labels (pass or fail) from the LLM. Review the generated open codes, group open codes into axial codes, and filter traces by axial code, model, or turn count.
 
 ![Axial codes table and cross-filtered charts](assets/axial-codes.png)
 
@@ -151,20 +155,23 @@ model for a run.
 
 ## Import Your Own Traces
 
-`autopsy` imports files, folders, and `.zip` archives from Claude Code (`~/.claude/projects/`), Codex CLI (`~/.codex/sessions/`), Cursor (`~/.cursor/`), OpenTelemetry (OTLP JSON), Langfuse, Braintrust, and generic JSONL. Upload files with **Upload traces** in the web viewer, or import files from the command line:
+Debrief imports files, folders, and `.zip` archives from Claude Code (`~/.claude/projects/`), Codex CLI (`~/.codex/sessions/`), Cursor (`~/.cursor/`), OpenTelemetry (OTLP JSON), Langfuse, Braintrust, and generic JSONL. Upload files with **Upload traces** in the web viewer, or import files from the command line:
 
 ```bash
-uv run --no-sync autopsy import ~/.claude/projects/my-project/ --dataset my-traces
-uv run --no-sync autopsy serve
+uv run --no-sync debrief import ~/.claude/projects/my-project/ --dataset my-traces
+uv run --no-sync debrief serve
 ```
 
 ## Use the Claude Code Plugin
 
-Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/ea:import`, `/ea:code`, `/ea:axial`, `/ea:query`), and skills (`error-analysis`, `sqlite-ai-sql`):
+Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/autopsy:ea-import`, `/autopsy:ea-code`, `/autopsy:ea-axial`, `/autopsy:ea-query`), and skills (`error-analysis`, `sqlite-ai-sql`):
 
 ```bash
-claude --plugin-dir /path/to/autopsy
+cd /path/to/debrief
+claude --plugin-dir .
 ```
+
+The plugin reads app settings from `.env` in the directory where you start Claude Code. Export the app settings you need when starting Claude Code elsewhere. Set the viewer connection with a shell export such as `export DEBRIEF_URL=http://127.0.0.1:8420`. The legacy `AUTOPSY_URL` export also works.
 
 Claude Code shares the local LanceDB database and pushes live charts or trace views into any open web viewer tab.
 

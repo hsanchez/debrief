@@ -1,14 +1,21 @@
-"""Configuration for autopsy control plane, LanceDB storage, and model inference."""
+"""Configuration for Debrief, LanceDB storage, and model inference."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+  BaseSettings,
+  DotEnvSettingsSource,
+  EnvSettingsSource,
+  PydanticBaseSettingsSource,
+  SecretsSettingsSource,
+  SettingsConfigDict,
+)
 
 
 class Settings(BaseSettings):
-  model_config = SettingsConfigDict(env_prefix="AUTOPSY_", env_file=".env", extra="ignore")
+  model_config = SettingsConfigDict(env_prefix="DEBRIEF_", env_file=".env", extra="ignore")
 
   # LanceDB storage root: local directory or s3://bucket/prefix
   storage_uri: str = str(Path.home() / ".autopsy")
@@ -45,6 +52,54 @@ class Settings(BaseSettings):
   port: int = 8420
   api_token: str | None = None
   web_dist_dir: str | None = None
+
+  @classmethod
+  def settings_customise_sources(
+    cls,
+    settings_cls: type[BaseSettings],
+    init_settings: PydanticBaseSettingsSource,
+    env_settings: PydanticBaseSettingsSource,
+    dotenv_settings: PydanticBaseSettingsSource,
+    file_secret_settings: PydanticBaseSettingsSource,
+  ) -> tuple[PydanticBaseSettingsSource, ...]:
+    environment = cast(EnvSettingsSource, env_settings)
+    if environment.env_prefix != "DEBRIEF_":
+      return init_settings, env_settings, dotenv_settings, file_secret_settings
+
+    dotenv = cast(DotEnvSettingsSource, dotenv_settings)
+    secrets = cast(SecretsSettingsSource, file_secret_settings)
+    legacy_prefix = "AUTOPSY_"
+    # Preserve source precedence so exported legacy values still override either dotenv prefix.
+    return (
+      init_settings,
+      env_settings,
+      EnvSettingsSource(
+        settings_cls,
+        env_prefix=legacy_prefix,
+        case_sensitive=environment.case_sensitive,
+        env_ignore_empty=environment.env_ignore_empty,
+        env_parse_none_str=environment.env_parse_none_str,
+      ),
+      dotenv_settings,
+      DotEnvSettingsSource(
+        settings_cls,
+        env_prefix=legacy_prefix,
+        env_file=dotenv.env_file,
+        env_file_encoding=dotenv.env_file_encoding,
+        case_sensitive=dotenv.case_sensitive,
+        env_ignore_empty=dotenv.env_ignore_empty,
+        env_parse_none_str=dotenv.env_parse_none_str,
+      ),
+      file_secret_settings,
+      SecretsSettingsSource(
+        settings_cls,
+        env_prefix=legacy_prefix,
+        secrets_dir=secrets.secrets_dir,
+        case_sensitive=secrets.case_sensitive,
+        env_ignore_empty=secrets.env_ignore_empty,
+        env_parse_none_str=secrets.env_parse_none_str,
+      ),
+    )
 
 
 def get_settings() -> Settings:

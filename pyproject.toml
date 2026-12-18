@@ -39,6 +39,8 @@ dev = [
 dev = ["autopsy[dev,media]"]
 
 [project.scripts]
+debrief = "autopsy.cli:app"
+debrief-mcp = "autopsy.mcp_server:main"
 autopsy = "autopsy.cli:app"
 autopsy-mcp = "autopsy.mcp_server:main"
 

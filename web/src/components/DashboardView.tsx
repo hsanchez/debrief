@@ -376,7 +376,7 @@ export function DashboardView({
               terminal with the plugin directory to generate Mosaic charts into this view:
             </p>
             <pre className="code-block" style={{ fontSize: 11.5 }}>
-              {`AUTOPSY_URL="${window.location.origin}" claude --plugin-dir /path/to/autopsy`}
+              {`DEBRIEF_URL="${window.location.origin}" claude --plugin-dir /path/to/debrief`}
             </pre>
           </div>
         ) : (

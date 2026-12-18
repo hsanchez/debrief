@@ -1,9 +1,9 @@
 ---
 name: error-analysis
-description: Run a disciplined error-analysis loop over LLM/agent traces using autopsy (LanceDB and model-backed inference): import dumped traces, read failures, write notes, stream open codes, propose & merge Axial Codes, apply them across all traces, compare diverging runs, and create/pin charts to the live UI.
+description: Run a disciplined error-analysis loop over LLM/agent traces using Debrief (LanceDB and model-backed inference): import dumped traces, read failures, write notes, stream open codes, propose & merge Axial Codes, apply them across all traces, compare diverging runs, and create/pin charts to the live UI.
 ---
 
-# Error Analysis Workflow with `autopsy`
+# Error Analysis Workflow with Debrief
 
 Follow this loop whenever analyzing dumped agent or LLM traces:
 

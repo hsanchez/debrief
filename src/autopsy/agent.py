@@ -1,4 +1,4 @@
-"""Local Claude Code CLI runner (`claude -p --resume <session_id>`) + chart builders for autopsy.
+"""Local Claude Code CLI runner (`claude -p --resume <session_id>`) + chart builders for Debrief.
 
 Supports BOTH workflows seamlessly:
 1. Terminal Claude Code plugin (`claude --plugin-dir .`) driving the open web UI via MCP + SSE.
@@ -247,7 +247,7 @@ def build_agent_context(
   schema = "\n".join(f"- `{t}`: {', '.join(cols)}" for t, cols in store.describe_tables().items())
   if use_provider:
     return (
-      f"[autopsy context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
+      f"[Debrief context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
       f"Use ea_run_sql to query these tables with SQLite and AI functions.\n{schema}\n\n"
       "Use ordinary SQL filters first. For semantic judgments, use AI.IF(PROMPT(...)), "
       "AI.CLASSIFY(input, ['label_a', 'label_b']), or AI.MAP(input, instruction, max_tokens). "
@@ -256,7 +256,7 @@ def build_agent_context(
       "Use ea_create_chart to display useful aggregates.\n\n"
     )
   return (
-    f"[autopsy context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
+    f"[Debrief context: dataset={store.slug!r}, view={panel_path!r}]\n\n"
     f"Use ea_run_sql to query these tables with DataFusion SQL.\n{schema}\n\n"
     "AI functions need a configured model provider. Use stored trace fields for counts, "
     "filters, joins, and aggregates. Use ea_create_chart to display useful aggregates.\n\n"
@@ -264,7 +264,7 @@ def build_agent_context(
 
 
 class ClaudeCodeAgentRunner:
-  """Invokes the local `claude` CLI (`claude -p --resume <session_id>`) wired to `autopsy-mcp`.
+  """Invokes the local `claude` CLI (`claude -p --resume <session_id>`) wired to the Debrief MCP server.
 
   Preserves full native Claude Code multi-turn conversation history via `--resume`, and
   lets Claude drive the open web UI live via `ea_show_in_ui`, `ea_create_chart`, and `ea_pin_chart`.
@@ -277,7 +277,7 @@ class ClaudeCodeAgentRunner:
   @staticmethod
   def status() -> dict[str, Any]:
     claude_bin = shutil.which("claude")
-    mcp_bin = shutil.which("autopsy-mcp")
+    mcp_bin = shutil.which("debrief-mcp") or shutil.which("autopsy-mcp")
     return {
       "claude_cli_available": bool(claude_bin),
       "claude_path": claude_bin,
@@ -300,32 +300,33 @@ class ClaudeCodeAgentRunner:
         "type": "error",
         "error": (
           "Local Claude Code CLI (`claude`) was not found on this host. "
-          "Run `autopsy demo` locally alongside Claude Code."
+          "Run `debrief demo` locally alongside Claude Code."
         ),
       }
       return
 
     origin = (server_origin or f"http://{self.settings.host}:{self.settings.port}").rstrip("/")
-    mcp_bin = shutil.which("autopsy-mcp")
+    mcp_bin = shutil.which("debrief-mcp") or shutil.which("autopsy-mcp")
     if mcp_bin:
       mcp_cmd = {"command": mcp_bin, "args": []}
     else:
       mcp_cmd = {"command": "python3", "args": ["-m", "autopsy.mcp_server"]}
 
-    mcp_env: dict[str, str] = {
-      "AUTOPSY_STORAGE_URI": self.settings.storage_uri,
-      "AUTOPSY_URL": origin,
-    }
+    mcp_settings = {"STORAGE_URI": self.settings.storage_uri, "URL": origin}
     if self.settings.api_token:
-      mcp_env["AUTOPSY_API_TOKEN"] = self.settings.api_token
-
+      mcp_settings["API_TOKEN"] = self.settings.api_token
     for name in type(self.settings).model_fields:
       if name.startswith("inference_") and (value := getattr(self.settings, name)) is not None:
-        mcp_env[f"AUTOPSY_{name.upper()}"] = str(value)
+        mcp_settings[name.upper()] = str(value)
     if self.settings.inference_provider == "openai" and self.settings.openai_api_key:
-      mcp_env["AUTOPSY_OPENAI_API_KEY"] = self.settings.openai_api_key
+      mcp_settings["OPENAI_API_KEY"] = self.settings.openai_api_key
     if self.settings.inference_provider == "anthropic" and self.settings.anthropic_api_key:
-      mcp_env["AUTOPSY_ANTHROPIC_API_KEY"] = self.settings.anthropic_api_key
+      mcp_settings["ANTHROPIC_API_KEY"] = self.settings.anthropic_api_key
+    mcp_env = {
+      f"{prefix}_{name}": value
+      for name, value in mcp_settings.items()
+      for prefix in ("DEBRIEF", "AUTOPSY")
+    }
 
     mcp_config = {
       "mcpServers": {
@@ -377,7 +378,7 @@ class ClaudeCodeAgentRunner:
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "AUTOPSY_URL": origin},
+        env={**os.environ, "DEBRIEF_URL": origin, "AUTOPSY_URL": origin},
       )
       if proc.stdout is None:
         raise RuntimeError("Claude Code stdout was not captured.")

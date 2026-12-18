@@ -1,4 +1,4 @@
-"""FastMCP stdio server for the autopsy Claude Code plugin."""
+"""FastMCP stdio server for the Debrief Claude Code plugin."""
 
 from __future__ import annotations
 
@@ -42,8 +42,11 @@ _loop = ErrorAnalysisLoop(_settings, _inference, _bus)
 
 
 def _remote_base() -> str | None:
-  url = os.environ.get("AUTOPSY_URL", "").strip().rstrip("/")
-  return url or None
+  for name in ("DEBRIEF_URL", "AUTOPSY_URL"):
+    url = os.environ.get(name, "").strip().rstrip("/")
+    if url:
+      return url
+  return None
 
 
 def _api_headers() -> dict[str, str]:
@@ -57,7 +60,7 @@ def _ui_link(path: str) -> str:
 
 @mcp.tool()
 def ea_list_datasets() -> str:
-  """List all LanceDB datasets available in autopsy."""
+  """List all LanceDB datasets available in Debrief."""
   if _remote_base():
     r = httpx.get(f"{_remote_base()}/d.json", headers=_api_headers(), timeout=15)
     r.raise_for_status()
@@ -439,7 +442,7 @@ def ea_show_in_ui(
   compare: list[str] | None = None,
   axial_code: str | None = None,
 ) -> str:
-  """Navigate the user's open autopsy browser tab live via SSE to a specific trace, turn, comparison, or filtered slice."""
+  """Navigate the user's open Debrief browser tab live via SSE to a specific trace, turn, comparison, or filtered slice."""
   payload: dict[str, Any] = {}
   if tab:
     payload["tab"] = tab

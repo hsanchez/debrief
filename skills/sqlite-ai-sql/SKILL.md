@@ -1,9 +1,9 @@
 ---
 name: sqlite-ai-sql
-description: Query Autopsy traces and spans with SQL and optionally classify or analyze recorded behavior with SQLite-backed model inference.
+description: Query Debrief traces and spans with SQL and optionally classify or analyze recorded behavior with SQLite-backed model inference.
 ---
 
-# Query Autopsy traces
+# Query Debrief traces
 
 Use `ea_run_sql`. AI function calls use SQLite. Ordinary SQL uses DataFusion when no
 provider is configured. Use portable predicates when a query must work in both modes.

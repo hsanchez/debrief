@@ -1,14 +1,14 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "autopsy",
-  "displayName": "Autopsy",
+  "displayName": "Debrief",
   "version": "0.1.0",
   "description": "Command-line tool, local web viewer, and Claude Code plugin for finding failure patterns in LLM and agent traces using LanceDB and SQLite AI-SQL.",
   "author": {
     "name": "Full Stack Data Lab (CMU)",
     "url": "https://fsdatalab.github.io/"
   },
-  "repository": "https://github.com/ai-evals-course/autopsy",
+  "repository": "https://github.com/hsanchez/debrief",
   "license": "MIT",
   "keywords": ["sqlite", "error-analysis", "traces", "lancedb", "evals", "ai-sql"],
   "skills": "./skills/",

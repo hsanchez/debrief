@@ -133,7 +133,7 @@ async def test_unconfigured_provider_raises_unavailable_instead_of_simulating(
   settings = Settings(storage_uri=str(tmp_path), inference_provider=None)
   store = DatasetStore("no-provider", str(tmp_path / "no-provider"))
   loop = ErrorAnalysisLoop(settings, ProviderExecutor(settings), EventBus())
-  with pytest.raises(InferenceUnavailableError, match="AUTOPSY_INFERENCE_PROVIDER"):
+  with pytest.raises(InferenceUnavailableError, match="DEBRIEF_INFERENCE_PROVIDER"):
     await loop.start_open_coding_run(store, mode="uncoded_first", await_completion=True)
 
 

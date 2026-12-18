@@ -1,4 +1,4 @@
-"""CLI entrypoint (`autopsy serve`, `autopsy import`, `autopsy demo`, `autopsy mcp`)."""
+"""Debrief command-line entry point."""
 
 import asyncio
 import io
@@ -21,8 +21,8 @@ from autopsy.server import create_app
 from autopsy.store import StoreRegistry
 
 app = typer.Typer(
-  name="autopsy",
-  help="Command-line tool and local web viewer for finding failure patterns in LLM and agent traces.",
+  name="debrief",
+  help="Debrief helps find failure patterns in LLM and agent traces.",
 )
 console = Console()
 
@@ -32,16 +32,16 @@ def serve(
   host: str = typer.Option("127.0.0.1", help="Bind host"),
   port: int = typer.Option(8420, help="Bind port"),
   storage: Optional[str] = typer.Option(None, help="LanceDB storage root (local path or s3://...)"),
-  model: Optional[str] = typer.Option(None, help="Override AUTOPSY_INFERENCE_MODEL"),
+  model: Optional[str] = typer.Option(None, help="Override DEBRIEF_INFERENCE_MODEL"),
 ) -> None:
-  """Start the autopsy web UI and Datasette-style API server."""
+  """Start the Debrief web UI and Datasette-style API server."""
   settings = get_settings()
   if storage:
     settings.storage_uri = storage
   if model:
     settings.inference_model = model
 
-  console.print(f"[bold red]autopsy[/bold red] serving on http://{host}:{port}")
+  console.print(f"[bold #2456b8]Debrief[/bold #2456b8] serving on http://{host}:{port}")
   console.print(f"  LanceDB storage : {settings.storage_uri}")
   if settings.inference_provider:
     console.print(
@@ -49,7 +49,7 @@ def serve(
     )
   else:
     console.print(
-      "  Model inference  configure AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL"
+      "  Model inference  configure DEBRIEF_INFERENCE_PROVIDER and DEBRIEF_INFERENCE_MODEL"
     )
 
   settings.host, settings.port = host, port
@@ -97,10 +97,10 @@ def demo(
   host: str = typer.Option("127.0.0.1", help="Bind host"),
   port: int = typer.Option(8420, help="Bind port"),
   storage: Optional[str] = typer.Option(None, help="LanceDB storage root"),
-  model: Optional[str] = typer.Option(None, help="Override AUTOPSY_INFERENCE_MODEL"),
+  model: Optional[str] = typer.Option(None, help="Override DEBRIEF_INFERENCE_MODEL"),
   seed_only: bool = typer.Option(False, help="Import demo data and exit without starting server"),
 ) -> None:
-  """Load real multi-domain customer-service agent trajectories (τ²-bench) and launch autopsy."""
+  """Load real multi-domain customer-service agent trajectories (τ²-bench) and launch Debrief."""
   settings = get_settings()
   if storage:
     settings.storage_uri = storage
@@ -212,7 +212,7 @@ def list_datasets_cmd(
   if storage:
     settings.storage_uri = storage
   reg = StoreRegistry(settings.storage_uri)
-  tbl = Table(title="autopsy Datasets")
+  tbl = Table(title="Debrief Datasets")
   tbl.add_column("Dataset")
   tbl.add_column("Traces", justify="right")
   tbl.add_column("Notes", justify="right")
@@ -230,11 +230,11 @@ def push_cmd(
     ...,
     help="Local file or folder (~/.claude/projects/..., ~/.codex/sessions/..., ~/.cursor/..., ~/.gemini/antigravity/...)",
   ),
-  url: str = typer.Option(..., "--url", "-u", help="Target autopsy app URL"),
+  url: str = typer.Option(..., "--url", "-u", help="Target Debrief app URL"),
   dataset: str = typer.Option(..., "--dataset", "-d", help="Target dataset slug"),
   no_scrub: bool = typer.Option(False, "--no-scrub", help="Disable secret redaction"),
 ) -> None:
-  """Package local agent trace files/folders and upload them to a live autopsy web app."""
+  """Package local agent trace files/folders and upload them to a live Debrief web viewer."""
   p = path.expanduser()
   if not p.exists():
     console.print(f"[red]Path not found:[/red] {p}")
@@ -273,7 +273,7 @@ def push_cmd(
 
 @app.command()
 def mcp() -> None:
-  """Run the autopsy MCP server over stdio (used by the Claude Code plugin)."""
+  """Run the Debrief MCP server over stdio (used by the Claude Code plugin)."""
   # The MCP server initializes storage when it loads.
   import_module("autopsy.mcp_server").main()
 

@@ -144,7 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
   query_slot = asyncio.Lock()
   import_slots = asyncio.Semaphore(2)
 
-  app = FastAPI(title="autopsy", version="0.1.0")
+  app = FastAPI(title="Debrief", version="0.1.0")
   app.state.settings = active_settings
   app.state.registry = registry
   app.state.bus = bus
@@ -172,14 +172,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       or (origin is not None and origin != own_origin)
       or ((origin or fetch_site) and local_bind and request.url.hostname not in loopback_hosts)
     ):
-      return JSONResponse(status_code=403, content={"detail": "Cross-origin Autopsy API request."})
+      return JSONResponse(status_code=403, content={"detail": "Cross-origin Debrief API request."})
     if not local_bind or active_settings.api_token:
       supplied = request.headers.get("authorization", "")
       if not active_settings.api_token or not secrets.compare_digest(
         supplied.encode(), f"Bearer {active_settings.api_token}".encode()
       ):
         return JSONResponse(
-          status_code=401, content={"detail": "Valid Autopsy API token required."}
+          status_code=401, content={"detail": "Valid Debrief API token required."}
         )
     return None
 

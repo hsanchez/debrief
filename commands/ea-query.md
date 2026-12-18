@@ -1,5 +1,5 @@
 ---
-description: Run SQL and classify trace text over an Autopsy dataset
+description: Run SQL and classify trace text over a Debrief dataset
 ---
 
 Use `ea_run_sql` for filters, counts, and aggregations. With a model provider configured,

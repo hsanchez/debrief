@@ -13,6 +13,7 @@ from typing import Any, Literal, NoReturn
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic_settings import SettingsConfigDict
 
 from autopsy import agent, mcp_server
 from autopsy.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
@@ -40,7 +41,7 @@ def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None
       "-B",
       "-c",
       "import os, sys\n"
-      "os.environ['AUTOPSY_STORAGE_URI'] = sys.argv[1]\n"
+      "os.environ['DEBRIEF_STORAGE_URI'] = sys.argv[1]\n"
       "for name in ('quail', '_quail_native', 'modal', 'autopsy.quail_exec'):\n"
       "    sys.modules[name] = None\n"
       "from autopsy.cli import app\n"
@@ -50,6 +51,66 @@ def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None
     ],
     check=True,
   )
+
+
+@pytest.mark.parametrize(
+  ("environment", "dotenv", "expected"),
+  [
+    ({"AUTOPSY_INFERENCE_MODEL": "legacy-export"}, "", "legacy-export"),
+    ({"DEBRIEF_INFERENCE_MODEL": "debrief-export"}, "", "debrief-export"),
+    ({}, "AUTOPSY_INFERENCE_MODEL=legacy-file\n", "legacy-file"),
+    ({}, "DEBRIEF_INFERENCE_MODEL=debrief-file\n", "debrief-file"),
+    (
+      {"AUTOPSY_INFERENCE_MODEL": "legacy-export", "DEBRIEF_INFERENCE_MODEL": "debrief-export"},
+      "",
+      "debrief-export",
+    ),
+    (
+      {},
+      "AUTOPSY_INFERENCE_MODEL=legacy-file\nDEBRIEF_INFERENCE_MODEL=debrief-file\n",
+      "debrief-file",
+    ),
+    (
+      {"AUTOPSY_INFERENCE_MODEL": "legacy-export"},
+      "DEBRIEF_INFERENCE_MODEL=debrief-file\n",
+      "legacy-export",
+    ),
+  ],
+)
+def test_settings_accept_both_prefixes(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  environment: dict[str, str],
+  dotenv: str,
+  expected: str,
+) -> None:
+  for prefix in ("DEBRIEF", "AUTOPSY"):
+    monkeypatch.delenv(f"{prefix}_INFERENCE_MODEL", raising=False)
+  for name, value in environment.items():
+    monkeypatch.setenv(name, value)
+
+  env_file = tmp_path / ".env"
+  env_file.write_text(dotenv)
+
+  class DotenvSettings(Settings):
+    model_config = SettingsConfigDict(env_file=env_file)
+
+  assert DotenvSettings().inference_model == expected
+
+
+def test_settings_preserve_legacy_file_secrets(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  for prefix in ("DEBRIEF", "AUTOPSY"):
+    monkeypatch.delenv(f"{prefix}_API_TOKEN", raising=False)
+
+  class FileSecretSettings(Settings):
+    model_config = SettingsConfigDict(env_file=None, secrets_dir=tmp_path)
+
+  (tmp_path / "AUTOPSY_API_TOKEN").write_text("legacy-token")
+  assert FileSecretSettings().api_token == "legacy-token"
+  (tmp_path / "DEBRIEF_API_TOKEN").write_text("debrief-token")
+  assert FileSecretSettings().api_token == "debrief-token"
 
 
 @pytest.mark.parametrize(
@@ -839,8 +900,8 @@ async def test_provider_cancel_does_not_turn_unfinished_windows_into_clean_trace
 @pytest.mark.parametrize(
   ("model", "base_url", "missing_setting"),
   [
-    (" ", "https://example.test/v1", "AUTOPSY_INFERENCE_MODEL"),
-    ("test", None, "AUTOPSY_INFERENCE_BASE_URL"),
+    (" ", "https://example.test/v1", "DEBRIEF_INFERENCE_MODEL"),
+    ("test", None, "DEBRIEF_INFERENCE_BASE_URL"),
   ],
 )
 def test_incomplete_provider_configuration_returns_service_unavailable(
@@ -1102,6 +1163,12 @@ async def test_initial_agent_stream_disconnect_removes_mcp_config(
 
   stream = runner.chat_stream(store, message="Hi")
   assert (await anext(stream))["type"] == "status"
-  assert list(tmp_path.glob("tmp*.json"))
+  (config_path,) = tmp_path.glob("tmp*.json")
+  server_config = json.loads(config_path.read_text())["mcpServers"]["autopsy"]
+  assert server_config["command"] == "/unused/debrief-mcp"
+  for prefix in ("DEBRIEF", "AUTOPSY"):
+    assert server_config["env"][f"{prefix}_STORAGE_URI"] == str(tmp_path)
+    assert server_config["env"][f"{prefix}_INFERENCE_API_KEY"] == "test"
+    assert server_config["env"][f"{prefix}_URL"] == "http://127.0.0.1:8420"
   await stream.aclose()
   assert not list(tmp_path.glob("tmp*.json"))

@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "autopsy": {
-      "command": "uvx",
-      "args": ["--from", "autopsy", "autopsy-mcp"]
+      "command": "uv",
+      "args": ["run", "--project", "${CLAUDE_PLUGIN_ROOT}", "--locked", "--no-dev", "--isolated", "debrief-mcp"]
     }
   }
 }

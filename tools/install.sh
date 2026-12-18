@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Autopsy and its development dependencies. Pass additional uv sync options as arguments.
+# Install Debrief and its development dependencies. Pass additional uv sync options as arguments.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

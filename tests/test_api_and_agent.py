@@ -159,7 +159,7 @@ def test_datasette_endpoints_and_agent_panel(tmp_path: Path) -> None:
     "/api/v1/datasets/swe-bench-qwen/runs", json={"run_type": "open_code_uncoded"}
   )
   assert unavailable.status_code == 503
-  assert "AUTOPSY_INFERENCE_PROVIDER" in unavailable.json()["detail"]
+  assert "DEBRIEF_INFERENCE_PROVIDER" in unavailable.json()["detail"]
   assert client.get("/api/v1/quail/status").status_code == 404
 
 

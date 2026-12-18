@@ -1,4 +1,4 @@
-"""Run Autopsy's semantic operations with hosted or local model APIs."""
+"""Run Debrief's semantic operations with hosted or local model APIs."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ class ModelProvider:
       Request = import_module("google.auth.transport.requests").Request
     except ImportError as exc:
       raise InferenceError(
-        "Install Autopsy with the vertex extra to use Google credentials."
+        "Install Debrief with the vertex extra to use Google credentials."
       ) from exc
     try:
       if self._credentials is None:
@@ -140,7 +140,7 @@ class ModelProvider:
         settings.inference_api_key or settings.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY")
       )
       if not key:
-        raise InferenceError("Configure AUTOPSY_INFERENCE_API_KEY or ANTHROPIC_API_KEY.")
+        raise InferenceError("Configure DEBRIEF_INFERENCE_API_KEY or ANTHROPIC_API_KEY.")
       headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
       body = {
         "model": settings.inference_model,
@@ -153,7 +153,7 @@ class ModelProvider:
     elif provider == "vertex":
       token, project, headers = await self._vertex_credentials()
       if not project:
-        raise InferenceError("Configure AUTOPSY_INFERENCE_VERTEX_PROJECT.")
+        raise InferenceError("Configure DEBRIEF_INFERENCE_VERTEX_PROJECT.")
       location = settings.inference_vertex_location
       if not re.fullmatch(r"[a-z0-9-]+", location):
         raise InferenceError("Invalid Vertex AI location.")
@@ -185,7 +185,7 @@ class ModelProvider:
       if provider == "openai":
         key = key or settings.openai_api_key or os.getenv("OPENAI_API_KEY")
         if not key:
-          raise InferenceError("Configure AUTOPSY_INFERENCE_API_KEY or OPENAI_API_KEY.")
+          raise InferenceError("Configure DEBRIEF_INFERENCE_API_KEY or OPENAI_API_KEY.")
       if key:
         headers["Authorization"] = f"Bearer {key}"
       if not text_mode and settings.inference_json_mode:
@@ -306,10 +306,10 @@ class ProviderExecutor:
     """
     if not self.settings.inference_provider or not self.settings.inference_model.strip():
       raise InferenceUnavailableError(
-        "Configure AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL."
+        "Configure DEBRIEF_INFERENCE_PROVIDER and DEBRIEF_INFERENCE_MODEL."
       )
     if self.backend_mode == "openai-compatible" and not self.settings.inference_base_url:
-      raise InferenceUnavailableError("Configure AUTOPSY_INFERENCE_BASE_URL for the model server.")
+      raise InferenceUnavailableError("Configure DEBRIEF_INFERENCE_BASE_URL for the model server.")
 
   def cancel(self, query_id: str) -> bool:
     task = self._queries.get(query_id)

@@ -55,7 +55,7 @@ function useDatasetRequest<T>(
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
-        console.error("Autopsy dataset request failed", { dataset, resource, error });
+        console.error("Debrief dataset request failed", { dataset, resource, error });
         reportStatus("failed");
       },
     );
@@ -509,7 +509,7 @@ export default function App() {
           ) : (
             <span
               className="muted"
-              title="Set AUTOPSY_INFERENCE_PROVIDER and AUTOPSY_INFERENCE_MODEL. For an OpenAI-compatible server, also set AUTOPSY_INFERENCE_BASE_URL. Restart Debrief after updating the settings."
+              title="Set DEBRIEF_INFERENCE_PROVIDER and DEBRIEF_INFERENCE_MODEL. For an OpenAI-compatible server, also set DEBRIEF_INFERENCE_BASE_URL. Restart Debrief after updating the settings."
             >
               Model provider needed for AI analysis
             </span>
