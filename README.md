@@ -164,7 +164,7 @@ uv run --no-sync debrief serve
 
 ## Use the Claude Code Plugin
 
-Launch Claude Code with the repository path to load the `debrief` MCP server (Model Context Protocol server), slash commands (`/debrief:ea-import`, `/debrief:ea-code`, `/debrief:ea-axial`, `/debrief:ea-query`), and skills (`error-analysis`, `sqlite-ai-sql`):
+Launch Claude Code with the repository path to load the `debrief` MCP server (Model Context Protocol server), slash commands (`/debrief:ea-import`, `/debrief:ea-code`, `/debrief:ea-axial`, `/debrief:ea-query`), and skills (`error-analysis`, `sql-traces`):
 
 ```bash
 cd /path/to/debrief

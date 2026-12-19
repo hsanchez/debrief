@@ -1,5 +1,5 @@
 ---
-name: sqlite-ai-sql
+name: sql-traces
 description: Query Debrief traces and spans with SQL and optionally classify or analyze recorded behavior with SQLite-backed model inference.
 ---
 
