@@ -25,6 +25,7 @@ def test_claude_plugin_manifest_valid() -> None:
   assert launcher["args"][-1] == "debrief-mcp"
   assert (root / "skills" / "error-analysis" / "SKILL.md").exists()
   assert (root / "skills" / "sqlite-ai-sql" / "SKILL.md").exists()
+  assert (root / "skills" / "sql-traces" / "SKILL.md").exists()
 
 
 @pytest.mark.parametrize(
