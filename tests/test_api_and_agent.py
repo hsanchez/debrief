@@ -207,6 +207,47 @@ async def test_trace_import_keeps_api_responsive(
   assert events.get_nowait() == {"event": "traces_imported", "data": result.json()}
 
 
+@pytest.mark.parametrize(
+  ("method", "url"),
+  [
+    ("get_trace_detail", "/d/reads/traces/missing.json"),
+    ("query_traces", "/d/reads/traces.json"),
+    ("list_annotations", "/d/reads/annotations.json"),
+    ("list_active_open_codes", "/d/reads/open-codes.json"),
+  ],
+)
+async def test_slow_store_read_keeps_api_responsive(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, url: str
+) -> None:
+  app = create_app(Settings(storage_uri=str(tmp_path), inference_provider=None))
+  started = asyncio.Event()
+  release = Event()
+  loop = asyncio.get_running_loop()
+  read = getattr(DatasetStore, method)
+
+  def pause_read(self: DatasetStore, *args: Any, **kwargs: Any) -> Any:
+    loop.call_soon_threadsafe(started.set)
+    if not release.wait(timeout=5):
+      raise TimeoutError("The test did not release the store read.")
+    return read(self, *args, **kwargs)
+
+  monkeypatch.setattr(DatasetStore, method, pause_read)
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=app), base_url="http://test"
+  ) as client:
+    async with asyncio.TaskGroup() as tasks:
+      slow = tasks.create_task(client.get(url))
+      try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        health = await asyncio.wait_for(client.get("/api/health"), timeout=5)
+        assert health.status_code == 200
+        assert not slow.done()
+      finally:
+        release.set()
+
+  assert slow.result().status_code in {200, 404}
+
+
 async def test_concurrent_trace_uploads_deduplicate(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

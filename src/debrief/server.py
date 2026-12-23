@@ -52,7 +52,7 @@ from debrief.schemas import (
   UpdateAnnotationRequest,
   UpdateAxialCodeRequest,
 )
-from debrief.store import StoreRegistry
+from debrief.store import DatasetStore, StoreRegistry
 from debrief.wildclaw import import_wildclawbench
 
 logger = logging.getLogger(__name__)
@@ -227,19 +227,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       "inference_model": active_settings.inference_model,
     }
 
+  # Store calls block on disk I/O. FastAPI runs plain `def` handlers in a worker thread, and
+  # async handlers open datasets through this helper, so one slow read cannot stall the event loop.
+  async def open_dataset(slug: str) -> DatasetStore:
+    return await asyncio.to_thread(registry.get_dataset, slug)
+
   # -----------------------------------------------------------------------
   # Datasette-style Read URLs (/d, /d/{dataset}/traces[.json|.csv|.jsonl|.parquet], ...)
   # -----------------------------------------------------------------------
 
   @app.get("/d")
   @app.get("/d.{fmt}")
-  async def list_datasets_view(fmt: str = "json") -> Response:
+  def list_datasets_view(fmt: str = "json") -> Response:
     datasets = registry.list_datasets()
     return _serialize_rows(datasets, fmt, {"datasets": datasets})
 
   @app.get("/d/{dataset}/traces")
   @app.get("/d/{dataset}/traces.{fmt}")
-  async def traces_view(
+  def traces_view(
     dataset: str,
     fmt: str = "json",
     outcome: str | None = None,
@@ -274,7 +279,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return _serialize_rows(result["rows"], fmt, result)
 
   @app.get("/d/{dataset}/traces/{trace_id_maybe_ext}")
-  async def trace_detail_view(dataset: str, trace_id_maybe_ext: str) -> Response:
+  def trace_detail_view(dataset: str, trace_id_maybe_ext: str) -> Response:
     trace_id, ext = _split_suffix(trace_id_maybe_ext)
     ds = registry.get_dataset(dataset)
     detail = ds.get_trace_detail(trace_id)
@@ -283,7 +288,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return _serialize_rows([detail], ext or "json", detail)
 
   @app.get("/d/{dataset}/compare/{left_id}/{right_id_maybe_ext}")
-  async def compare_traces_view(dataset: str, left_id: str, right_id_maybe_ext: str) -> Response:
+  def compare_traces_view(dataset: str, left_id: str, right_id_maybe_ext: str) -> Response:
     right_id, ext = _split_suffix(right_id_maybe_ext)
     ds = registry.get_dataset(dataset)
     left = ds.get_trace_detail(left_id)
@@ -304,37 +309,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.get("/d/{dataset}/axial-codes")
   @app.get("/d/{dataset}/axial-codes.{fmt}")
-  async def axial_codes_view(dataset: str, fmt: str = "json") -> Response:
+  def axial_codes_view(dataset: str, fmt: str = "json") -> Response:
     ds = registry.get_dataset(dataset)
     items = ds.list_axial_codes()
     return _serialize_rows(items, fmt, {"dataset": dataset, "axial_codes": items})
 
   @app.get("/d/{dataset}/open-codes")
   @app.get("/d/{dataset}/open-codes.{fmt}")
-  async def open_codes_view(dataset: str, fmt: str = "json") -> Response:
+  def open_codes_view(dataset: str, fmt: str = "json") -> Response:
     ds = registry.get_dataset(dataset)
     items = ds.list_active_open_codes()
     return _serialize_rows(items, fmt, {"dataset": dataset, "open_codes": items})
 
   @app.get("/d/{dataset}/annotations")
   @app.get("/d/{dataset}/annotations.{fmt}")
-  async def annotations_view(
-    dataset: str, fmt: str = "json", trace_id: str | None = None
-  ) -> Response:
+  def annotations_view(dataset: str, fmt: str = "json", trace_id: str | None = None) -> Response:
     ds = registry.get_dataset(dataset)
     items = ds.list_annotations(trace_id=trace_id)
     return _serialize_rows(items, fmt, {"dataset": dataset, "annotations": items})
 
   @app.get("/d/{dataset}/runs")
   @app.get("/d/{dataset}/runs.{fmt}")
-  async def runs_view(dataset: str, fmt: str = "json") -> Response:
+  def runs_view(dataset: str, fmt: str = "json") -> Response:
     ds = registry.get_dataset(dataset)
     items = ds.list_runs()
     return _serialize_rows(items, fmt, {"dataset": dataset, "runs": items})
 
   @app.get("/d/{dataset}/charts")
   @app.get("/d/{dataset}/charts.{fmt}")
-  async def charts_view(dataset: str, fmt: str = "json") -> Response:
+  def charts_view(dataset: str, fmt: str = "json") -> Response:
     ds = registry.get_dataset(dataset)
     payload = build_charts_payload(ds)
     return _serialize_rows(list(payload["charts"].values()), fmt, payload)
@@ -350,7 +353,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       if rejection is not None:
         return rejection
     if active_settings.inference_provider or ai_sql:
-      ds = await asyncio.to_thread(registry.get_dataset, dataset)
+      ds = await open_dataset(dataset)
       tables = await asyncio.to_thread(inference.query_tables, ds, sql)
       if dry_run:
         explain = inference.explain(sql, tables)
@@ -396,7 +399,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/classify")
   async def classify(dataset: str, body: ClassificationRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     try:
       return await inference.classify(ds, body)
     except ValueError as exc:
@@ -407,7 +410,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
   # -----------------------------------------------------------------------
 
   @app.post("/api/v1/datasets")
-  async def create_dataset(body: CreateDatasetRequest) -> dict[str, Any]:
+  def create_dataset(body: CreateDatasetRequest) -> dict[str, Any]:
     ds = registry.create_dataset(body.slug)
     return {"slug": ds.slug, "url": f"/d/{ds.slug}/traces"}
 
@@ -499,12 +502,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/traces/{trace_id}/view")
   async def record_trace_view(dataset: str, trace_id: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     return await ds.record_human_view(trace_id)
 
   @app.post("/api/v1/datasets/{dataset}/codes/review")
   async def review_open_codes(dataset: str, body: ReviewCodesRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     result = await ds.review_open_codes(
       trace_ids=body.trace_ids, raw_code=body.raw_code, status=body.status
     )
@@ -513,14 +516,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.delete("/api/v1/datasets/{dataset}/open-codes")
   async def clear_open_codes(dataset: str, only_ai_drafts: bool = False) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     result = await ds.clear_open_codes(only_ai_drafts=only_ai_drafts)
     bus.publish(dataset, "codes_reviewed", result)
     return result
 
   @app.post("/api/v1/datasets/{dataset}/annotations")
   async def create_annotation(dataset: str, body: CreateAnnotationRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     ann = await ds.add_annotation(body.model_dump())
     bus.publish(dataset, "annotation_added", ann)
     if body.trigger_rerun and body.is_exemplar:
@@ -531,7 +534,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
   async def update_annotation(
     dataset: str, annotation_id: str, body: UpdateAnnotationRequest
   ) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     updated = await ds.update_annotation(annotation_id, body.model_dump(exclude_none=True))
     if not updated:
       raise HTTPException(status_code=404, detail="Annotation not found")
@@ -541,7 +544,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.delete("/api/v1/datasets/{dataset}/annotations/{annotation_id}")
   async def delete_annotation(dataset: str, annotation_id: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     ok = await ds.delete_annotation(annotation_id)
     if not ok:
       raise HTTPException(status_code=404, detail="Annotation not found")
@@ -550,13 +553,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return {"deleted": True, "annotation_id": annotation_id}
 
   @app.get("/api/v1/datasets/{dataset}/prompt-preview")
-  async def prompt_preview(dataset: str, include_explain: bool = False) -> dict[str, Any]:
+  def prompt_preview(dataset: str, include_explain: bool = False) -> dict[str, Any]:
     ds = registry.get_dataset(dataset)
     return loop.preview_open_coding(ds, include_explain=include_explain)
 
   @app.post("/api/v1/datasets/{dataset}/runs")
   async def start_run(dataset: str, body: StartRunRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     if body.run_type in ("open_code_uncoded", "open_code_refresh"):
       mode = "uncoded_first" if body.run_type == "open_code_uncoded" else "refresh_all"
       return await loop.start_open_coding_run(ds, mode=mode, limit=body.limit, dry_run=body.dry_run)
@@ -572,7 +575,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/runs/cancel")
   async def cancel_run(dataset: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     cancelled = await loop.cancel_active_run(ds)
     return {"cancelled_query_id": cancelled}
 
@@ -598,14 +601,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/axial-codes")
   async def create_axial_code(dataset: str, body: CreateAxialCodeRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     return await ds.upsert_axial_code(body.model_dump())
 
   @app.patch("/api/v1/datasets/{dataset}/axial-codes/{axial_id}")
   async def update_axial_code(
     dataset: str, axial_id: str, body: UpdateAxialCodeRequest
   ) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     updated = await ds.update_axial_code(axial_id, body.model_dump(exclude_none=True))
     if not updated:
       raise HTTPException(status_code=404, detail="Axial code not found")
@@ -613,7 +616,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/axial-codes/merge")
   async def merge_axial_codes(dataset: str, body: MergeAxialCodesRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     try:
       return await ds.merge_axial_codes(
         body.source_ids,
@@ -625,25 +628,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.post("/api/v1/datasets/{dataset}/axial-codes/propose")
   async def propose_axial_codes(dataset: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     items = await propose_axial_codes_with_agent(ds)
     return {"dataset": dataset, "axial_codes": items}
 
   @app.post("/api/v1/datasets/{dataset}/axial-codes/apply")
   async def apply_axial_codes(dataset: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     return await loop.apply_axial_codes(ds)
 
   @app.delete("/api/v1/datasets/{dataset}/axial-codes")
   async def clear_axial_codes(dataset: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     result = await ds.clear_axial_codes()
     bus.publish(dataset, "axial_applied", result)
     return result
 
   @app.delete("/api/v1/datasets/{dataset}/axial-codes/{axial_id}")
   async def delete_axial_code(dataset: str, axial_id: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     ok = await ds.delete_axial_code(axial_id)
     if not ok:
       raise HTTPException(status_code=404, detail="Axial code not found")
@@ -656,19 +659,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     left_id: str | None = None,
     right_id: str | None = None,
   ) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     return await loop.run_semantic_divergence(ds, left_id=left_id, right_id=right_id)
 
   @app.get("/d/{dataset}/dashboard")
   @app.get("/d/{dataset}/dashboard.{fmt}")
-  async def dashboard_view(dataset: str, fmt: str = "json") -> Response:
+  def dashboard_view(dataset: str, fmt: str = "json") -> Response:
     ds = registry.get_dataset(dataset)
     pinned = ds.list_pinned_charts()
     return _serialize_rows(pinned, fmt, {"dataset": dataset, "pinned_charts": pinned})
 
   @app.post("/api/v1/datasets/{dataset}/charts/pin")
   async def pin_chart(dataset: str, body: PinChartRequest) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     saved = await ds.save_pinned_chart(
       title=body.title,
       sql=body.sql,
@@ -681,7 +684,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
   @app.delete("/api/v1/datasets/{dataset}/charts/{slug}")
   async def unpin_chart(dataset: str, slug: str) -> dict[str, Any]:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     ok = await ds.delete_pinned_chart(slug)
     if not ok:
       raise HTTPException(status_code=404, detail="Pinned chart not found")
@@ -710,7 +713,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
   async def agent_chat_stream(
     dataset: str, request: Request, body: AgentChatRequest
   ) -> StreamingResponse:
-    ds = registry.get_dataset(dataset)
+    ds = await open_dataset(dataset)
     origin = str(request.base_url).rstrip("/")
 
     async def _ndjson() -> AsyncIterator[str]:
