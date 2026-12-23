@@ -193,7 +193,9 @@ async def test_run_limited_finishes_operation_before_repeated_cancellation(
   with pytest.raises(asyncio.CancelledError):
     await caller
   assert not limit.locked()
-  assert "Operation failed after its caller was cancelled" in caplog.text
+  assert [record.getMessage() for record in caplog.records] == [
+    "Operation failed after its caller was cancelled"
+  ]
 
 
 async def test_unconfigured_provider_raises_unavailable_instead_of_simulating(

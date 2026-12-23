@@ -643,16 +643,20 @@ class ProviderExecutor:
 
         while True:
           pull = asyncio.create_task(asyncio.to_thread(pull_batch))
+          remaining = None if deadline is None else deadline - time.monotonic()
+          # asyncio.wait leaves the worker running when the wait ends early. asyncio.shield would
+          # also log the worker's expected stop error as an unhandled exception.
           try:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            async with asyncio.timeout(remaining):
-              batch = await asyncio.shield(pull)
-          except (asyncio.CancelledError, TimeoutError) as exc:
+            done, _ = await asyncio.wait((pull,), timeout=remaining)
+          except asyncio.CancelledError:
             stop.set()
             await _drain_tasks(pull)
-            if isinstance(exc, TimeoutError):
-              raise SQLiteQueryError("SQLite query exceeded its time limit.") from None
             raise
+          if not done:
+            stop.set()
+            await _drain_tasks(pull)
+            raise SQLiteQueryError("SQLite query exceeded its time limit.")
+          batch = pull.result()
           if batch is None:
             break
           columns, rows = batch

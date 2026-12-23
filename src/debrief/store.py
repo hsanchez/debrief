@@ -55,7 +55,8 @@ async def run_limited[Result](
   async with limit:
     task = asyncio.create_task(operation())
     try:
-      return await asyncio.shield(task)
+      # Unlike asyncio.shield, asyncio.wait does not log the operation's failure a second time.
+      await asyncio.wait((task,))
     except asyncio.CancelledError:
       # The operation may still be running in a worker thread or reading an open upload.
       while not task.done():
@@ -66,6 +67,7 @@ async def run_limited[Result](
       if not task.cancelled() and (error := task.exception()) is not None:
         logger.warning("Operation failed after its caller was cancelled", exc_info=error)
       raise
+    return task.result()
 
 
 # Remote datasets can be opened by more than one registry in a process.

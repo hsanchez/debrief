@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -16,8 +17,8 @@ from fastapi.testclient import TestClient
 from pydantic_settings import SettingsConfigDict
 
 from debrief import agent, mcp_server
-from debrief.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor
-from debrief.ai_sql.contracts import ModelOutput
+from debrief.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor, inference
+from debrief.ai_sql.contracts import ModelOutput, SQLiteQueryError
 from debrief.ai_sql.inference import ModelProvider
 from debrief.ai_sql.operators import Classification, Completion
 from debrief.config import Settings
@@ -1170,3 +1171,55 @@ async def test_initial_agent_stream_disconnect_removes_mcp_config(
   assert all(name.startswith("DEBRIEF_") for name in server_config["env"])
   await stream.aclose()
   assert not list(tmp_path.glob("tmp*.json"))
+
+
+_ENDLESS_SQL = (
+  "WITH RECURSIVE counter(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM counter) "
+  "SELECT count(*) FROM counter"
+)
+
+
+async def _consume(executor: ProviderExecutor, *, bounded: bool) -> None:
+  async for _ in executor.execute_stream(
+    query_id="endless", sql=_ENDLESS_SQL, tables={}, bounded=bounded
+  ):
+    pass
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+async def test_stopped_sql_query_logs_no_background_failure(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+  loop = asyncio.get_running_loop()
+  worker_started = asyncio.Event()
+  run_query = inference.query_batches
+
+  def without_sqlite_deadline(*args: Any, **kwargs: Any) -> Iterator[Any]:
+    # The executor's own timeout must stop the query, as when the deadline passes between checks.
+    kwargs["deadline"] = None
+    batches = run_query(*args, **kwargs)
+    loop.call_soon_threadsafe(worker_started.set)
+    yield from batches
+
+  monkeypatch.setattr(inference, "query_batches", without_sqlite_deadline)
+  executor = ProviderExecutor(
+    Settings(storage_uri=str(tmp_path), inference_provider=None, inference_sql_timeout_s=0.3)
+  )
+  unhandled: list[dict[str, Any]] = []
+  previous_handler = loop.get_exception_handler()
+  loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+  try:
+    if stop == "timeout":
+      with pytest.raises(SQLiteQueryError, match="exceeded its time limit"):
+        await _consume(executor, bounded=True)
+    else:
+      query = asyncio.create_task(_consume(executor, bounded=False))
+      await asyncio.wait_for(worker_started.wait(), timeout=5)
+      query.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await query
+    # The worker has finished; let callbacks scheduled by its completion run.
+    await asyncio.sleep(0)
+  finally:
+    loop.set_exception_handler(previous_handler)
+  assert [context["message"] for context in unhandled] == []
