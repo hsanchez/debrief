@@ -6,9 +6,8 @@ import asyncio
 import csv
 import io
 import json
-import logging
 import secrets
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -52,30 +51,8 @@ from debrief.schemas import (
   UpdateAnnotationRequest,
   UpdateAxialCodeRequest,
 )
-from debrief.store import DatasetStore, StoreRegistry
+from debrief.store import DatasetStore, StoreRegistry, run_limited
 from debrief.wildclaw import import_wildclawbench
-
-logger = logging.getLogger(__name__)
-
-
-async def _run_limited[Result](
-  limit: asyncio.Lock | asyncio.Semaphore,
-  operation: Callable[[], Coroutine[Any, Any, Result]],
-) -> Result:
-  async with limit:
-    task = asyncio.create_task(operation())
-    try:
-      return await asyncio.shield(task)
-    except asyncio.CancelledError:
-      # A cancelled request can still have an active worker or an upload file in use.
-      while not task.done():
-        try:
-          await asyncio.wait((task,))
-        except asyncio.CancelledError:
-          continue
-      if not task.cancelled() and (error := task.exception()) is not None:
-        logger.warning("Operation failed after its request was cancelled", exc_info=error)
-      raise
 
 
 def _serialize_rows(
@@ -389,7 +366,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise HTTPException(status_code=400, detail=f"SQL error: {exc}") from exc
       return _serialize_rows(rows, fmt, {"engine": "datafusion", "columns": cols, "rows": rows})
 
-    return await _run_limited(query_slot, lambda: asyncio.to_thread(execute_datafusion_query))
+    return await run_limited(query_slot, lambda: asyncio.to_thread(execute_datafusion_query))
 
   @app.post("/api/v1/datasets/{dataset}/sql")
   async def sql_post_view(dataset: str, body: SqlRequest, request: Request) -> Response:
@@ -420,7 +397,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       ds = await asyncio.to_thread(registry.create_dataset, dataset)
       return await seed_demo_dataset(ds)
 
-    return await _run_limited(import_slots, seed)
+    return await run_limited(import_slots, seed)
 
   @app.post("/api/v1/datasets/{dataset}/import-wildclaw")
   async def import_wildclaw(
@@ -436,7 +413,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       bus.publish(dataset, "traces_imported", result)
       return result
 
-    return await _run_limited(import_slots, import_benchmark)
+    return await run_limited(import_slots, import_benchmark)
 
   @app.post("/api/v1/datasets/{dataset}/import")
   async def import_traces(
@@ -498,7 +475,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
           bus.publish(dataset, "traces_imported", summary)
       return summary
 
-    return await _run_limited(import_slots, import_uploads)
+    return await run_limited(import_slots, import_uploads)
 
   @app.post("/api/v1/datasets/{dataset}/traces/{trace_id}/view")
   async def record_trace_view(dataset: str, trace_id: str) -> dict[str, Any]:
@@ -751,7 +728,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
       except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Mosaic SQL error: {exc}") from exc
 
-    ipc_bytes = await _run_limited(query_slot, lambda: asyncio.to_thread(execute_mosaic_query))
+    ipc_bytes = await run_limited(query_slot, lambda: asyncio.to_thread(execute_mosaic_query))
     if ipc_bytes is None:
       return Response(status_code=200)
     return Response(content=ipc_bytes, media_type="application/vnd.apache.arrow.stream")

@@ -8,6 +8,7 @@ import logging
 import re
 import uuid
 from _thread import LockType
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -19,6 +20,7 @@ import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 from filelock import FileLock
+from lancedb.index import FTS, Bitmap, BTree
 from lancedb.table import Table
 
 from debrief.schemas import (
@@ -36,6 +38,35 @@ from debrief.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def run_limited[Result](
+  limit: asyncio.Lock | asyncio.Semaphore,
+  operation: Callable[[], Coroutine[Any, Any, Result]],
+) -> Result:
+  """Run an operation while holding a limit.
+
+  Cancelling the caller never cancels the operation. The caller waits for it to finish, keeping
+  the limit held, so its side effects always complete and the next holder cannot overlap it.
+
+  Raises:
+    asyncio.CancelledError: The caller was cancelled. Raised after the operation finishes.
+  """
+  async with limit:
+    task = asyncio.create_task(operation())
+    try:
+      return await asyncio.shield(task)
+    except asyncio.CancelledError:
+      # The operation may still be running in a worker thread or reading an open upload.
+      while not task.done():
+        try:
+          await asyncio.wait((task,))
+        except asyncio.CancelledError:
+          continue
+      if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("Operation failed after its caller was cancelled", exc_info=error)
+      raise
+
 
 # Remote datasets can be opened by more than one registry in a process.
 _remote_import_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
@@ -115,6 +146,11 @@ class DatasetStore:
   def read_rows(self, name: str) -> list[dict[str, Any]]:
     return self.read_arrow(name).to_pylist()
 
+  async def _write[Result](self, operation: Callable[[], Result]) -> Result:
+    # LanceDB writes block on disk I/O, so they run in a worker thread. The lock stays held until
+    # the worker finishes, even if the caller is cancelled, so two writes never overlap.
+    return await run_limited(self._lock, lambda: asyncio.to_thread(operation))
+
   def _replace_table(self, name: str, rows: list[dict[str, Any]]) -> None:
     schema = TABLE_SCHEMAS[name]
     tbl = pa.Table.from_pylist(rows, schema=schema)
@@ -126,22 +162,22 @@ class DatasetStore:
     if traces_tbl.count_rows() > 0:
       for col in ("trace_id", "task_id"):
         try:
-          traces_tbl.create_index(col, config=lancedb.index.BTree(), replace=True)
+          traces_tbl.create_index(col, config=BTree(), replace=True)
         except Exception:
           logger.debug("Could not refresh the traces index on %s", col, exc_info=True)
       for col in ("outcome", "model", "status", "source_format"):
         try:
-          traces_tbl.create_index(col, config=lancedb.index.Bitmap(), replace=True)
+          traces_tbl.create_index(col, config=Bitmap(), replace=True)
         except Exception:
           logger.debug("Could not refresh the traces index on %s", col, exc_info=True)
       try:
-        traces_tbl.create_index("outcome_text", config=lancedb.index.FTS(), replace=True)
+        traces_tbl.create_index("outcome_text", config=FTS(), replace=True)
       except Exception:
         logger.debug("Could not refresh a search index", exc_info=True)
     spans_tbl = self.table("spans")
     if spans_tbl.count_rows() > 0:
       try:
-        spans_tbl.create_index("trace_id", config=lancedb.index.BTree(), replace=True)
+        spans_tbl.create_index("trace_id", config=BTree(), replace=True)
       except Exception:
         logger.debug("Could not refresh a search index", exc_info=True)
 
@@ -279,7 +315,7 @@ class DatasetStore:
     return out
 
   async def record_human_view(self, trace_id: str) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       rows = self.read_rows("trace_reviews")
       now = utc_now()
       found = None
@@ -300,6 +336,8 @@ class DatasetStore:
       self._replace_table("trace_reviews", rows)
       return found
 
+    return await self._write(write)
+
   async def review_open_codes(
     self,
     *,
@@ -308,7 +346,8 @@ class DatasetStore:
     status: str = "accepted",
   ) -> dict[str, Any]:
     """Accept or dismiss AI-generated open codes for one or many traces (or by raw_code)."""
-    async with self._lock:
+
+    def write() -> dict[str, Any]:
       targets = set(trace_ids)
       all_codes = self.read_rows("codes")
       if raw_code:
@@ -343,9 +382,12 @@ class DatasetStore:
       self._replace_table("trace_reviews", list(by_tid.values()))
       return {"updated": len(targets), "status": status, "trace_ids": sorted(targets)}
 
+    return await self._write(write)
+
   async def clear_open_codes(self, *, only_ai_drafts: bool = False) -> dict[str, Any]:
     """Clear all open codes (or only unaccepted AI-generated draft codes), preserving human notes."""
-    async with self._lock:
+
+    def write() -> dict[str, Any]:
       all_codes = self.read_rows("codes")
       rev_rows = self.read_rows("trace_reviews")
       now = utc_now()
@@ -370,6 +412,8 @@ class DatasetStore:
           r["updated_at"] = now
       self._replace_table("trace_reviews", rev_rows)
       return {"cleared": active_count, "only_ai_drafts": False}
+
+    return await self._write(write)
 
   def query_traces(
     self,
@@ -814,7 +858,7 @@ class DatasetStore:
     return rows
 
   async def add_annotation(self, row: dict[str, Any]) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       now = utc_now()
       full = {
         "annotation_id": row.get("annotation_id") or f"ann_{uuid.uuid4().hex[:10]}",
@@ -835,10 +879,12 @@ class DatasetStore:
       self.table("annotations").add(pa.Table.from_pylist([full], schema=ANNOTATIONS_SCHEMA))
       return full
 
+    return await self._write(write)
+
   async def update_annotation(
     self, annotation_id: str, patch: dict[str, Any]
   ) -> dict[str, Any] | None:
-    async with self._lock:
+    def write() -> dict[str, Any] | None:
       rows = self.read_rows("annotations")
       updated: dict[str, Any] | None = None
       for r in rows:
@@ -854,8 +900,10 @@ class DatasetStore:
       self._replace_table("annotations", rows)
       return updated
 
+    return await self._write(write)
+
   async def delete_annotation(self, annotation_id: str) -> bool:
-    async with self._lock:
+    def write() -> bool:
       rows = self.read_rows("annotations")
       kept = [r for r in rows if r["annotation_id"] != annotation_id]
       if len(kept) == len(rows):
@@ -863,12 +911,14 @@ class DatasetStore:
       self._replace_table("annotations", kept)
       return True
 
+    return await self._write(write)
+
   # -----------------------------------------------------------------------
   # Prompt Versions, Runs, and Streamed Open Codes
   # -----------------------------------------------------------------------
 
   async def add_prompt_version(self, pv: dict[str, Any]) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       existing = self.read_rows("prompt_versions")
       next_num = max((r.get("version_num", 0) for r in existing), default=0) + 1
       row = {
@@ -887,13 +937,15 @@ class DatasetStore:
       self.table("prompt_versions").add(pa.Table.from_pylist([row], schema=PROMPT_VERSIONS_SCHEMA))
       return row
 
+    return await self._write(write)
+
   def list_prompt_versions(self) -> list[dict[str, Any]]:
     rows = self.read_rows("prompt_versions")
     rows.sort(key=lambda r: r.get("version_num", 0), reverse=True)
     return rows
 
   async def upsert_run(self, run: dict[str, Any]) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       rows = self.read_rows("runs")
       found = False
       for idx, r in enumerate(rows):
@@ -905,6 +957,8 @@ class DatasetStore:
         rows.append(run)
       self._replace_table("runs", rows)
       return run
+
+    return await self._write(write)
 
   def list_runs(self) -> list[dict[str, Any]]:
     rows = self.read_rows("runs")
@@ -921,7 +975,8 @@ class DatasetStore:
     """Append a batch of streamed open codes and assign monotonic seq_id."""
     if not batch_rows:
       return []
-    async with self._lock:
+
+    def write() -> list[dict[str, Any]]:
       existing = self.read_rows("codes")
       next_seq = max((r.get("seq_id", 0) for r in existing), default=0) + 1
       new_trace_ids = {r["trace_id"] for r in batch_rows}
@@ -955,6 +1010,8 @@ class DatasetStore:
 
       self._replace_table("codes", updated_existing + stamped)
       return stamped
+
+    return await self._write(write)
 
   def list_active_open_codes(self) -> list[dict[str, Any]]:
     by_trace = self._active_codes_by_trace()
@@ -1028,7 +1085,7 @@ class DatasetStore:
     return out
 
   async def upsert_axial_code(self, data: dict[str, Any]) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       rows = self.read_rows("axial_codes")
       now = utc_now()
       slug = data.get("slug") or slugify(data["name"])
@@ -1059,10 +1116,12 @@ class DatasetStore:
       self._replace_table("axial_codes", rows)
       return new_row
 
+    return await self._write(write)
+
   async def update_axial_code(
     self, axial_code_id: str, patch: dict[str, Any]
   ) -> dict[str, Any] | None:
-    async with self._lock:
+    def write() -> dict[str, Any] | None:
       rows = self.read_rows("axial_codes")
       target = None
       for r in rows:
@@ -1083,13 +1142,15 @@ class DatasetStore:
       self._replace_table("axial_codes", rows)
       return target
 
+    return await self._write(write)
+
   async def merge_axial_codes(
     self,
     source_ids: list[str],
     target_name: str | None = None,
     target_definition: str | None = None,
   ) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       rows = self.read_rows("axial_codes")
       sources = [r for r in rows if r["axial_code_id"] in source_ids or r["slug"] in source_ids]
       if len(sources) < 2:
@@ -1135,6 +1196,8 @@ class DatasetStore:
       self._replace_table("trace_axial_codes", new_links)
       return primary
 
+    return await self._write(write)
+
   async def set_trace_axial_codes(
     self,
     new_links: list[dict[str, Any]],
@@ -1142,7 +1205,7 @@ class DatasetStore:
     *,
     preserve_pairs: set[tuple[str, str]] | None = None,
   ) -> int:
-    async with self._lock:
+    def write() -> int:
       now = utc_now()
       formatted = [
         {
@@ -1175,8 +1238,10 @@ class DatasetStore:
         self._replace_table("trace_axial_codes", kept + formatted)
       return len(formatted)
 
+    return await self._write(write)
+
   async def delete_axial_code(self, axial_code_id: str) -> bool:
-    async with self._lock:
+    def write() -> bool:
       rows = self.read_rows("axial_codes")
       kept = [r for r in rows if r["axial_code_id"] != axial_code_id]
       if len(kept) == len(rows):
@@ -1187,13 +1252,17 @@ class DatasetStore:
       self._replace_table("trace_axial_codes", kept_links)
       return True
 
+    return await self._write(write)
+
   async def clear_axial_codes(self) -> dict[str, int]:
-    async with self._lock:
+    def write() -> dict[str, int]:
       n_codes = len(self.read_rows("axial_codes"))
       n_links = len(self.read_rows("trace_axial_codes"))
       self._replace_table("axial_codes", [])
       self._replace_table("trace_axial_codes", [])
       return {"deleted_axial_codes": n_codes, "deleted_links": n_links}
+
+    return await self._write(write)
 
   # -----------------------------------------------------------------------
   # Trace Comparisons (Structural + Semantic Divergence)
@@ -1202,7 +1271,8 @@ class DatasetStore:
   async def save_comparisons(self, items: list[dict[str, Any]]) -> None:
     if not items:
       return
-    async with self._lock:
+
+    def write() -> None:
       existing = self.read_rows("trace_comparisons")
       by_pair = {(r["left_trace_id"], r["right_trace_id"]): r for r in existing}
       now = utc_now()
@@ -1222,6 +1292,8 @@ class DatasetStore:
           "created_at": now,
         }
       self._replace_table("trace_comparisons", list(by_pair.values()))
+
+    return await self._write(write)
 
   def get_comparison(self, left_id: str, right_id: str) -> dict[str, Any] | None:
     for r in self.read_rows("trace_comparisons"):
@@ -1266,7 +1338,7 @@ class DatasetStore:
     description: str = "",
     slug: str | None = None,
   ) -> dict[str, Any]:
-    async with self._lock:
+    def write() -> dict[str, Any]:
       rows = self.read_rows("saved_queries")
       chosen_slug = slug or f"{slugify(title)}_{uuid.uuid4().hex[:4]}"
       now = utc_now()
@@ -1290,14 +1362,18 @@ class DatasetStore:
         "created_at": now,
       }
 
+    return await self._write(write)
+
   async def delete_pinned_chart(self, slug: str) -> bool:
-    async with self._lock:
+    def write() -> bool:
       rows = self.read_rows("saved_queries")
       kept = [r for r in rows if r["slug"] != slug]
       if len(kept) == len(rows):
         return False
       self._replace_table("saved_queries", kept)
       return True
+
+    return await self._write(write)
 
   # -----------------------------------------------------------------------
   # Unified Apache DataFusion CPU SQL Engine (0 GPU cost)

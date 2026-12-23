@@ -248,6 +248,38 @@ async def test_slow_store_read_keeps_api_responsive(
   assert slow.result().status_code in {200, 404}
 
 
+async def test_slow_store_write_keeps_api_responsive(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  app = create_app(Settings(storage_uri=str(tmp_path), inference_provider=None))
+  started = asyncio.Event()
+  release = Event()
+  loop = asyncio.get_running_loop()
+  replace_table = DatasetStore._replace_table
+
+  def pause_write(self: DatasetStore, name: str, rows: list[dict[str, Any]]) -> None:
+    loop.call_soon_threadsafe(started.set)
+    if not release.wait(timeout=5):
+      raise TimeoutError("The test did not release the store write.")
+    replace_table(self, name, rows)
+
+  monkeypatch.setattr(DatasetStore, "_replace_table", pause_write)
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=app), base_url="http://test"
+  ) as client:
+    async with asyncio.TaskGroup() as tasks:
+      slow = tasks.create_task(client.post("/api/v1/datasets/writes/traces/trace-1/view"))
+      try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        health = await asyncio.wait_for(client.get("/api/health"), timeout=5)
+        assert health.status_code == 200
+        assert not slow.done()
+      finally:
+        release.set()
+
+  assert slow.result().json()["human_views"] == 1
+
+
 async def test_concurrent_trace_uploads_deduplicate(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

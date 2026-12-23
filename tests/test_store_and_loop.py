@@ -1,6 +1,9 @@
 """Tests for LanceDB store, DataFusion SQL, open-coding loop, axial merge/apply, and divergence."""
 
+import asyncio
 from pathlib import Path
+from threading import Event
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
@@ -17,7 +20,7 @@ from debrief.query_execution import (
   normalize_divergence_row,
   normalize_open_code_row,
 )
-from debrief.store import DatasetStore
+from debrief.store import DatasetStore, run_limited
 
 
 async def test_store_crud_and_datafusion_sql(tmp_path: Path) -> None:
@@ -125,6 +128,72 @@ async def test_structural_and_semantic_divergence(
   result = await loop.run_semantic_divergence(store, left_id=left_id, right_id=right_id)
   assert len(result["comparisons"]) == 1
   assert "Turn 5" in result["comparisons"][0]["divergence_summary"]
+
+
+async def test_cancelled_write_keeps_the_lock_until_its_worker_finishes(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  store = DatasetStore("demo", str(tmp_path / "demo"))
+  loop = asyncio.get_running_loop()
+  first_started = asyncio.Event()
+  release_first = Event()
+  writes: list[str] = []
+  replace_table = DatasetStore._replace_table
+
+  def tracked_replace(self: DatasetStore, name: str, rows: list[dict[str, Any]]) -> None:
+    writes.append("start")
+    if len(writes) == 1:
+      loop.call_soon_threadsafe(first_started.set)
+      if not release_first.wait(timeout=5):
+        raise TimeoutError("The test did not release the first write.")
+    replace_table(self, name, rows)
+    writes.append("end")
+
+  monkeypatch.setattr(DatasetStore, "_replace_table", tracked_replace)
+  first = asyncio.create_task(store.record_human_view("trace-1"))
+  await asyncio.wait_for(first_started.wait(), timeout=5)
+  first.cancel()
+  second = asyncio.create_task(store.record_human_view("trace-1"))
+  await asyncio.sleep(0.2)
+  try:
+    assert writes == ["start"]
+    assert not first.done()
+  finally:
+    release_first.set()
+
+  with pytest.raises(asyncio.CancelledError):
+    await first
+  result = await asyncio.wait_for(second, timeout=5)
+  assert writes == ["start", "end", "start", "end"]
+  assert result["human_views"] == 2
+
+
+async def test_run_limited_finishes_operation_before_repeated_cancellation(
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  limit = asyncio.Lock()
+  started = asyncio.Event()
+  release = asyncio.Event()
+
+  async def operation() -> None:
+    started.set()
+    await release.wait()
+    raise RuntimeError("write failed")
+
+  caller = asyncio.create_task(run_limited(limit, operation))
+  await asyncio.wait_for(started.wait(), timeout=5)
+  caller.cancel()
+  await asyncio.sleep(0)
+  caller.cancel()
+  await asyncio.sleep(0)
+  assert not caller.done()
+  assert limit.locked()
+
+  release.set()
+  with pytest.raises(asyncio.CancelledError):
+    await caller
+  assert not limit.locked()
+  assert "Operation failed after its caller was cancelled" in caplog.text
 
 
 async def test_unconfigured_provider_raises_unavailable_instead_of_simulating(
