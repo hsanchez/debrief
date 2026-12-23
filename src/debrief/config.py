@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,7 @@ class Settings(BaseSettings):
 
   # LanceDB storage root: local directory or s3://bucket/prefix
   storage_uri: str = Field(default_factory=lambda: str(default_storage_root()))
+  postgres_uri: SecretStr | None = None
 
   # Provider-backed trace inference.
   inference_provider: Literal["openai", "anthropic", "vertex", "openai-compatible"] | None = None

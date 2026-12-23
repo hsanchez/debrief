@@ -2,18 +2,31 @@
 
 import asyncio
 import io
+import json
+import time
 import zipfile
 from importlib import import_module
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Any, Optional
 
 import httpx
+import pyarrow as pa
 import typer
 import uvicorn
 from rich.console import Console
 from rich.table import Table
 
 from debrief import dtap, resolvebench, taubench, wildclaw
+from debrief.ai_sql.contracts import InferenceError, SQLiteQueryError
+from debrief.ai_sql.inference import ProviderExecutor
+from debrief.ai_sql.multimodal import encode_blob_rows
+from debrief.ai_sql.postgres import (
+  POSTGRES_INPUT_TABLE,
+  PostgresSourceError,
+  read_named_postgres,
+  read_postgres,
+)
+from debrief.ai_sql.sqlite import MAX_SQL_INPUT_BYTES
 from debrief.config import get_settings
 from debrief.demo_data import seed_demo_dataset
 from debrief.importers import import_path_into_store
@@ -201,6 +214,149 @@ def demo(
     )
   if not seed_only:
     serve(host=host, port=port, storage=settings.storage_uri, model=model)
+
+
+def _read_analysis_sql(path: Path, param_hint: str = "analysis_sql") -> str:
+  sql = path.read_text(encoding="utf-8")
+  if not sql.strip():
+    raise typer.BadParameter("Provide a SQLite AI-SQL query.", param_hint=param_hint)
+  return sql
+
+
+async def _collect_sql(
+  executor: ProviderExecutor,
+  sql: str,
+  tables: dict[str, pa.Table],
+  *,
+  sqlite_source: Path | None = None,
+) -> dict[str, Any]:
+  rows: list[dict[str, Any]] = []
+  metrics: dict[str, Any] = {}
+  async for batch, metrics in executor.execute_stream(
+    query_id="cli-sql", sql=sql, tables=tables, sqlite_source=sqlite_source
+  ):
+    rows.extend(encode_blob_rows(batch))
+  return {"analysis": metrics, "rows": rows}
+
+
+def _echo_sql_result(result: dict[str, Any]) -> None:
+  try:
+    output = json.dumps(result, allow_nan=False)
+  except ValueError:
+    raise SQLiteQueryError(
+      "Analysis returned a non-finite number. Cast it to text or return SQL NULL."
+    ) from None
+  typer.echo(output)
+
+
+@app.command("query-sqlite")
+def query_sqlite(
+  database: Annotated[
+    Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="Existing SQLite file.")
+  ],
+  analysis_sql: Annotated[
+    Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="SQLite AI-SQL file.")
+  ],
+  explain: Annotated[
+    bool, typer.Option(help="Show the SQLite plan without running inference.")
+  ] = False,
+) -> None:
+  """Query an existing SQLite file through the read-only local schema."""
+  try:
+    analysis = _read_analysis_sql(analysis_sql)
+    executor = ProviderExecutor(get_settings())
+    if explain:
+      plan = executor.explain(analysis, {}, sqlite_source=database)
+      _echo_sql_result({"engine": "sqlite", "explain": {"plan_text": plan.plan_text}})
+      return
+    result = asyncio.run(_collect_sql(executor, analysis, {}, sqlite_source=database))
+    _echo_sql_result(result)
+  except (OSError, UnicodeError, InferenceError, SQLiteQueryError) as error:
+    typer.echo(str(error), err=True)
+    raise typer.Exit(code=1) from None
+
+
+@app.command("query-postgres")
+def query_postgres(
+  source_sql: Annotated[
+    Path,
+    typer.Argument(
+      exists=True, dir_okay=False, readable=True, help="Named AI-SQL or PostgreSQL SELECT file."
+    ),
+  ],
+  analysis_sql: Annotated[
+    Path | None,
+    typer.Argument(
+      exists=True,
+      dir_okay=False,
+      readable=True,
+      help="SQLite AI-SQL file for a separate PostgreSQL SELECT.",
+    ),
+  ] = None,
+  max_rows: Annotated[
+    int, typer.Option(min=1, max=10_000, help="Maximum PostgreSQL result rows.")
+  ] = 1000,
+  max_input_mib: Annotated[
+    int,
+    typer.Option(min=1, max=MAX_SQL_INPUT_BYTES // (1024 * 1024), help="Maximum Arrow input MiB."),
+  ] = 16,
+  source_timeout: Annotated[
+    int, typer.Option(min=1, max=600, help="PostgreSQL statement timeout in seconds.")
+  ] = 30,
+  explain: Annotated[
+    bool, typer.Option(help="Show the source SQL and SQLite plan for a one-file query.")
+  ] = False,
+) -> None:
+  """Run AI-SQL against PostgreSQL using a named table or a separate source SELECT."""
+  settings = get_settings()
+  if settings.postgres_uri is None:
+    raise typer.BadParameter("Set DEBRIEF_POSTGRES_URI to a read-only PostgreSQL connection URI.")
+
+  if explain and analysis_sql is not None:
+    raise typer.BadParameter("--explain takes a single AI-SQL file with a named PostgreSQL table.")
+
+  try:
+    executor = ProviderExecutor(settings)
+    uri = settings.postgres_uri.get_secret_value()
+    max_bytes = max_input_mib * 1024 * 1024
+    timeout_ms = source_timeout * 1000
+    started = time.monotonic()
+    if analysis_sql is None:
+      scan = read_named_postgres(
+        uri,
+        _read_analysis_sql(source_sql, param_hint="source_sql"),
+        max_rows=max_rows,
+        max_bytes=max_bytes,
+        statement_timeout_ms=timeout_ms,
+        explain=explain,
+      )
+      analysis, candidates = scan.analysis_sql, scan.table
+      tables = {POSTGRES_INPUT_TABLE: candidates}
+      if explain:
+        plan = executor.explain(analysis, tables)
+        _echo_sql_result({"explain": {"source_sql": scan.source_sql, "plan_text": plan.plan_text}})
+        return
+    else:
+      analysis = _read_analysis_sql(analysis_sql)
+      candidates = read_postgres(
+        uri,
+        source_sql.read_text(encoding="utf-8"),
+        max_rows=max_rows,
+        max_bytes=max_bytes,
+        statement_timeout_ms=timeout_ms,
+      )
+      tables = {"candidates": candidates}
+    source_metrics = {
+      "rows": candidates.num_rows,
+      "arrow_bytes": candidates.nbytes,
+      "wall_s": round(time.monotonic() - started, 3),
+    }
+
+    result = asyncio.run(_collect_sql(executor, analysis, tables))
+    _echo_sql_result({"source": source_metrics, **result})
+  except (OSError, UnicodeError, PostgresSourceError, InferenceError, SQLiteQueryError) as error:
+    typer.echo(str(error), err=True)
+    raise typer.Exit(code=1) from None
 
 
 @app.command("datasets")

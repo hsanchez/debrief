@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import closing
 from functools import partial
+from pathlib import Path
 from secrets import token_bytes
 from threading import Event
 from typing import Any, cast
@@ -81,20 +82,26 @@ def _prompt(
   if template is None or any(value is None for value in values):
     return None
   images: list[str] = []
+  inputs: dict[str, str] = {}
 
   def substitute(match: re.Match[str]) -> str:
     index = int(match[1])
     if index >= len(values):
       raise SQLiteQueryError(f"PROMPT placeholder {{{index}}} has no matching argument.")
-    value = unpack_input(values[index], tag, check_image)
-    if isinstance(value, ImagePrompt):
-      images.extend(value.images)
-      validate_attachments(images)
-      return value.text
-    return str(value)
+    label = f"input {index}"
+    if label not in inputs:
+      value = unpack_input(values[index], tag, check_image)
+      if isinstance(value, ImagePrompt):
+        images.extend(value.images)
+        validate_attachments(images)
+        value = value.text
+      inputs[label] = str(value)
+    return f"[{label}]"
 
   try:
-    text = re.sub(r"\{([0-9]+)\}", substitute, str(template))
+    question = re.sub(r"\{([0-9]+)\}", substitute, str(template))
+    # Row values go in a JSON object so their text stays separate from the question.
+    text = question + "\n" + json.dumps({"inputs": inputs}, ensure_ascii=False)
     return pack_prompt(text, tuple(images), tag)
   except ValueError as exc:
     raise SQLiteQueryError(str(exc)) from None
@@ -205,12 +212,15 @@ def query_batches(
   tables: dict[str, pa.Table],
   *,
   infer: Callable[..., Any] | None = None,
+  sqlite_source: Path | None = None,
   batch_size: int = 64,
   explain: bool = False,
   stop: Event | None = None,
   deadline: float | None = None,
 ) -> Generator[tuple[list[str], list[dict[str, Any]]], None, None]:
   """Yield the columns and row batches of one read-only query.
+
+  An external SQLite file is available under the local schema.
 
   Raises:
       SQLiteQueryError: The SQL is invalid or exceeds a configured limit.
@@ -276,7 +286,17 @@ def query_batches(
 
   try:
     # Only one worker operation uses the connection at a time. Batch pulls may use different threads.
-    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as connection:
+    timeout = min(5.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 5.0
+    with closing(
+      sqlite3.connect(
+        ":memory:", uri=sqlite_source is not None, check_same_thread=False, timeout=timeout
+      )
+    ) as connection:
+      if sqlite_source is not None and not should_stop():
+        # Keep application functions out of schema-defined expressions in the source file.
+        connection.execute("PRAGMA trusted_schema = OFF")
+        source_uri = sqlite_source.absolute().as_uri() + "?mode=ro"
+        connection.execute("ATTACH DATABASE ? AS local", (source_uri,))
       if deadline is not None:
         if not explain and sum(table.nbytes for table in tables.values()) > MAX_SQL_INPUT_BYTES:
           raise SQLiteQueryError("SQL inputs exceed the size limit. Query a smaller dataset.")

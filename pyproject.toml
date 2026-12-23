@@ -27,6 +27,7 @@ dependencies = [
 [project.optional-dependencies]
 vertex = ["google-auth[requests]>=2.0"]
 media = ["pillow>=11.3", "pypdfium2>=4.30"]
+postgres = ["adbc-driver-manager>=1.10,<2", "adbc-driver-postgresql>=1.10,<2", "sqlglot>=29,<30"]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
@@ -36,7 +37,7 @@ dev = [
 ]
 
 [dependency-groups]
-dev = ["debrief[dev,media]"]
+dev = ["debrief[dev,media,postgres]"]
 
 [project.scripts]
 debrief = "debrief.cli:app"

@@ -18,7 +18,7 @@ uv run --no-sync debrief demo
 
 `debrief demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
 
-Development defaults to Python 3.14 and includes the media dependencies for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes.
+Development defaults to Python 3.14 and includes the media and PostgreSQL extras for the checks. To use Python 3.12, pass `--python 3.12` to `uv sync` and `uv run`. Run `./tools/install.sh` to install dependencies and pass options such as `--extra vertex` to `uv sync`. Run `uv run prek run --all-files` and `uv run pytest` to check changes. To also run the live PostgreSQL tests, set `DEBRIEF_TEST_POSTGRES_URI` to a disposable database. The tests replace its `debrief_live` schema.
 
 After updating an existing checkout, run `uv sync` to install the new commands. Use `uv run debrief serve` to open your datasets. The default data directory is `~/.debrief`. Set `DEBRIEF_STORAGE_URI` to use a different location. If you import Debrief modules directly from Python, use `debrief` as the package name.
 
@@ -66,7 +66,7 @@ Ad hoc SQL has a 120-second time limit and a ceiling of 500 AI evaluations, incl
 answers. Override these with `DEBRIEF_INFERENCE_SQL_TIMEOUT_S` and
 `DEBRIEF_INFERENCE_SQL_AI_LIMIT`. Alias duplicate column names in join results.
 
-Provider HTTP requests are same-origin in the browser. For a non-loopback bind, set
+Debrief checks the browser origin on model-backed API requests. For a non-loopback bind, set
 `DEBRIEF_API_TOKEN` and send it as a Bearer token. For remote access to the web UI,
 use a reverse proxy that authenticates users and adds the token to upstream API requests.
 Setting the token also requires it on loopback HTTP requests.
@@ -81,6 +81,11 @@ SELECT trace_id, AI.CLASSIFY(window_text, ['tool_misuse', 'other']) AS label
 FROM candidates
 WHERE AI.IF(PROMPT('Is there a behavioral failure in this window? {0}', window_text))
 ```
+
+`PROMPT` sends the question with each `{n}` replaced by `[input n]`, followed by the values
+as a JSON object. Row text stays separate from the question, which reduces prompt
+injection without preventing it. Use `PROMPT` instead of `||` to put row values into a
+model question.
 
 `AI.EXTRACT(text, {'field': 'Question'})` returns exact quotes in a JSON object.
 `AI.EXTRACT_SPAN` returns the same fields with zero-based character offsets and an
@@ -161,6 +166,146 @@ Debrief imports files, folders, and `.zip` archives from Claude Code (`~/.claude
 uv run --no-sync debrief import ~/.claude/projects/my-project/ --dataset my-traces
 uv run --no-sync debrief serve
 ```
+
+## Analyze traces in SQLite
+
+Use `query-sqlite` to run one AI-SQL statement against an existing SQLite file. Qualify
+source tables with `local`. Debrief opens the file read-only and SQLite uses its indexes
+without copying tables into memory. The [ad hoc SQL limits](#configure-model-inference)
+apply.
+
+For a database with `trace_spans(span_id, kind, exit_code, error_text)`, save this query
+as `analysis.sql`:
+
+```sql
+WITH candidates AS (
+  SELECT span_id, error_text
+  FROM local.trace_spans
+  WHERE kind = 'tool_result' AND exit_code <> 0
+  ORDER BY span_id
+  LIMIT 20
+)
+SELECT span_id, AI.IF(PROMPT('Does this error report a timeout? {0}', error_text)) AS timeout
+FROM candidates;
+```
+
+```bash
+uv run --no-sync debrief query-sqlite traces.db analysis.sql --explain
+uv run --no-sync debrief query-sqlite traces.db analysis.sql
+```
+
+`--explain` returns SQLite's query plan without running inference. Queries that call a model
+use the configured [model provider](#configure-model-inference).
+
+## Analyze traces in PostgreSQL
+
+Set `DEBRIEF_POSTGRES_URI` in the shell or `.env` for a PostgreSQL role with read access
+to the intended source tables or views. Debrief's read-only transaction guards against
+mistakes. Grant the role only `SELECT` so PostgreSQL enforces it. The `postgres` extra
+installs the ADBC driver and SQL parser. For remote connections, configure
+`sslmode=verify-full` and a trusted CA.
+See the [PostgreSQL TLS documentation](https://www.postgresql.org/docs/current/libpq-ssl.html).
+
+Source limits default to 1,000 rows, 16 MiB of Arrow data, and a 30-second statement
+timeout. Change them with `--max-rows`, `--max-input-mib`, and `--source-timeout`.
+Debrief adds `connect_timeout=5` to the URI unless it already sets one.
+Debrief checks Arrow bytes as it receives each batch, before loading rows into SQLite.
+Use a view or a source query to bound large values before transfer. JSON output reports
+source rows, Arrow bytes, query timings, and model calls.
+
+### Query a named table
+
+Use one AI-SQL file with a `pg.<schema>.<table>` reference. For a PostgreSQL
+`public.trace_spans` table with `run_id`, integer `exit_code`, and `error_text`,
+save this query as `analysis.sql`:
+
+```sql
+SELECT s.run_id,
+       AI.IF(PROMPT('Does this error report a timeout? {0}', s.error_text)) AS timeout
+FROM pg.public.trace_spans AS s
+WHERE s.exit_code <> 0 AND s.error_text IS NOT NULL;
+```
+
+```bash
+uv run --extra postgres debrief query-postgres analysis.sql --explain
+uv run --extra postgres debrief query-postgres analysis.sql
+```
+
+Debrief fetches the referenced columns and pushes simple integer comparisons joined by
+`AND` into PostgreSQL. SQLite rechecks every filter and runs the AI operators. Aggregates,
+sorting, and `LIMIT` in the AI-SQL statement also run in SQLite. The source row and byte
+limits apply before those operations. `--explain` shows the exact bounded PostgreSQL
+`SELECT` and the SQLite query plan. It reads the source schema without fetching trace rows
+or running inference.
+
+Use qualified columns and explicit inner joins with equality keys to join tables
+on one PostgreSQL source. PostgreSQL runs the join and supported filters. Use a view
+or a separate source query for other join types, CTEs, or PostgreSQL-specific predicates.
+
+### Query a PostgreSQL attachment from Python
+
+Install the `postgres` extra and [configure a model provider](#configure-model-inference).
+`Postgres(uri=...)` sets the database connection. Its `max_rows`, `max_bytes`, and
+`statement_timeout_ms` limits default to the same values as the CLI. `Settings()`
+configures inference.
+Attachment names are case-insensitive. Two-part names such as `shop.reviews` use the
+`public` schema. Use `shop.sales.reviews` for another schema.
+
+```python
+import os
+
+import debrief
+
+shop = debrief.Postgres(uri=os.environ["DEBRIEF_POSTGRES_URI"])
+config = debrief.Settings()
+
+with debrief.Session(config=config) as session:
+  session.attach("shop", shop)
+  refunds = session.sql("""
+    SELECT r.id, p.name
+    FROM shop.reviews r
+    JOIN shop.products p ON r.product_id = p.id
+    WHERE r.rating <= 2
+      AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+  """).collect()
+
+print(refunds.to_pylist())
+```
+
+Each statement uses one attachment. Each collection opens a read-only PostgreSQL
+transaction and applies the attachment's row, byte, and statement timeout limits. `collect()` returns a PyArrow
+table with types inferred from the SQLite values. Columns with no values have Arrow
+null type. List the output columns on joins and alias computed columns.
+
+In async code, use `await query.collect_async()`. An already running source read may
+continue to its statement timeout after the caller cancels.
+
+`query.explain()` returns a `QueryPlan` with the bounded PostgreSQL `source_sql` and SQLite
+`plan_text`, the same plan as `query-postgres --explain`. It reads the column catalog but no
+rows and runs no inference. Use `await query.explain_async()` in async code. Catch
+`debrief.PostgresSourceError`, `debrief.SQLiteQueryError`, and `debrief.InferenceError` for
+source, analysis, and model failures. Call `session.close()` when you don't use `with`.
+
+### Supply a separate source query
+
+```bash
+uv run --extra postgres debrief query-postgres \
+  examples/postgres/retry-candidates.sql examples/postgres/retry-analysis.sql
+```
+
+The first file is a `SELECT` that runs in a read-only PostgreSQL transaction. The second
+runs in SQLite against those rows as `candidates`. Keep filters, joins, and aggregates in the
+source query so SQLite receives only the evidence needed for analysis. Use a PostgreSQL
+view to reuse that preparation. For large tables, inspect the source plan in PostgreSQL
+with [`EXPLAIN`](https://www.postgresql.org/docs/current/sql-explain.html).
+
+The example expects a `trace_spans` table or view with `run_id`, `seq` (unique per run),
+`kind`, `tool_name`, `args_json` (`jsonb`), `exit_code`, and `error_text`. Each
+`tool_result` row carries the corresponding call's name and arguments. Use SQL `NULL`
+for missing arguments. The example finds up to 50 groups of three or more consecutive
+failed attempts with the same tool and arguments. The configured
+[model provider](#configure-model-inference) extracts a quote from the final error and
+summarizes it.
 
 ## Use the Claude Code Plugin
 

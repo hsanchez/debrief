@@ -298,10 +298,12 @@ class PromptCompiler:
       "Use null if the record is ambiguous. Use empty evidence for false or null."
     )
     escaped = instruction.replace("'", "''")
+    # The evidence is AI.MAP's input document, which is already sent as JSON data. PROMPT would
+    # turn it into a question with separate inputs.
     return (
       "SELECT trace_id, handoff_turn AS start_turn, handoff_turn AS end_turn, "
-      f"AI.MAP(PROMPT('First recorded human handoff attempt at turn {{0}}.\n{{1}}', "
-      f"handoff_turn, behavior_text), '{escaped}', {max_tokens}) AS open_code "
+      "AI.MAP('First recorded human handoff attempt at turn ' || handoff_turn || '.' "
+      f"|| char(10) || behavior_text, '{escaped}', {max_tokens}) AS open_code "
       "FROM handoff_traces"
     )
 
