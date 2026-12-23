@@ -21,6 +21,12 @@ from debrief.config import Settings
 
 LIVE_URI = os.environ.get("DEBRIEF_TEST_POSTGRES_URI")
 
+# CI provides a server, so a missing URI there means these tests would skip unnoticed.
+if LIVE_URI is None and os.environ.get("CI"):
+  pytest.fail(
+    "CI must set DEBRIEF_TEST_POSTGRES_URI to run the live PostgreSQL tests.", pytrace=False
+  )
+
 pytestmark = pytest.mark.skipif(LIVE_URI is None, reason="Set DEBRIEF_TEST_POSTGRES_URI.")
 
 _SCHEMA = """
