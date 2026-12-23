@@ -18,6 +18,87 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+const DATASET_EVENTS = [
+  "run_started",
+  "run_progress",
+  "code_batch",
+  "run_completed",
+  "run_cancelled",
+  "run_failed",
+  "axial_applied",
+  "codes_reviewed",
+  "traces_imported",
+  "annotation_added",
+  "annotation_updated",
+  "annotation_deleted",
+  "chart_pinned",
+  "chart_unpinned",
+  "sql_progress",
+  "ui_focus",
+] as const;
+
+type DatasetEventType = (typeof DATASET_EVENTS)[number];
+
+type DatasetEvents = {
+  addEventListener: (type: DatasetEventType, listener: (event: Event) => void) => void;
+  close: () => void;
+};
+
+// Browsers allow six HTTP/1.1 connections per host and each EventSource holds one until closed.
+// One tab per dataset holds the stream and relays its events to the other tabs on that dataset,
+// so a tab adds a connection only for a dataset no other tab has open.
+export function subscribeDatasetEvents(dataset: string): DatasetEvents {
+  const target = new EventTarget();
+  const dispatch = (type: string, data: string) => target.dispatchEvent(new MessageEvent(type, { data }));
+  const closed = new AbortController();
+  let source: EventSource | null = null;
+  const openStream = (relay: (type: string, data: string) => void) => {
+    const stream = new EventSource(`/api/v1/datasets/${dataset}/events`);
+    for (const type of DATASET_EVENTS) {
+      stream.addEventListener(type, (event) => relay(type, (event as MessageEvent<string>).data));
+    }
+    source = stream;
+  };
+  const addEventListener = (type: DatasetEventType, listener: (event: Event) => void) =>
+    target.addEventListener(type, listener);
+  const closeStream = () => {
+    closed.abort();
+    source?.close();
+  };
+
+  // Web Locks need a secure context, which excludes plain HTTP on a non-loopback host.
+  if (!("locks" in navigator) || typeof BroadcastChannel === "undefined") {
+    openStream(dispatch);
+    return { addEventListener, close: closeStream };
+  }
+
+  const name = `debrief-events:${dataset}`;
+  const channel = new BroadcastChannel(name);
+  channel.onmessage = (event: MessageEvent<{ type: string; data: string }>) => dispatch(event.data.type, event.data.data);
+  navigator.locks
+    .request(name, { signal: closed.signal }, () => {
+      // Aborting after the grant does not reject the request, so close() may already have run.
+      if (closed.signal.aborted) return;
+      openStream((type, data) => {
+        channel.postMessage({ type, data });
+        dispatch(type, data);
+      });
+      return new Promise<void>((release) => closed.signal.addEventListener("abort", () => release()));
+    })
+    .catch((error: unknown) => {
+      if (closed.signal.aborted) return;
+      console.warn(`Could not share the ${dataset} event stream across tabs; opening one for this tab.`, error);
+      openStream(dispatch);
+    });
+  return {
+    addEventListener,
+    close: () => {
+      closeStream();
+      channel.close();
+    },
+  };
+}
+
 export const api = {
   getHealth: () =>
     req<{
@@ -99,7 +180,8 @@ export const api = {
       body: JSON.stringify({ trace_ids: body.trace_ids ?? [], raw_code: body.raw_code ?? null, status: body.status }),
     }),
 
-  getTrace: (dataset: string, traceId: string) => req<TraceDetail>(`/d/${dataset}/traces/${traceId}.json`),
+  getTrace: (dataset: string, traceId: string, signal?: AbortSignal) =>
+    req<TraceDetail>(`/d/${dataset}/traces/${traceId}.json`, { signal }),
 
   compareTraces: (dataset: string, leftId: string, rightId: string) =>
     req<ComparePayload>(`/d/${dataset}/compare/${leftId}/${rightId}.json`),
@@ -114,8 +196,8 @@ export const api = {
     );
   },
 
-  listAnnotations: (dataset: string) =>
-    req<{ annotations: AnnotationItem[] }>(`/d/${dataset}/annotations.json`),
+  listAnnotations: (dataset: string, signal?: AbortSignal) =>
+    req<{ annotations: AnnotationItem[] }>(`/d/${dataset}/annotations.json`, { signal }),
 
   addAnnotation: (dataset: string, traceId: string, noteText: string, turnNumber = 0) =>
     req<AnnotationItem>(`/api/v1/datasets/${dataset}/annotations`, {

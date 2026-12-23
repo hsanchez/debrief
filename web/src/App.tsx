@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "./api";
+import { api, subscribeDatasetEvents } from "./api";
 import { AxialCodesView } from "./components/AxialCodesView";
 import { CompareView } from "./components/CompareView";
 import { DashboardView, type DraftChart, type SqlProgressEvent } from "./components/DashboardView";
@@ -161,7 +161,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    const es = new EventSource(`/api/v1/datasets/${dataset}/events`);
+    const es = subscribeDatasetEvents(dataset);
     es.addEventListener("run_started", (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as {

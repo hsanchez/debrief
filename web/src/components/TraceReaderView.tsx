@@ -5,6 +5,8 @@ import { TaskId } from "./TaskId";
 import { TurnBlock } from "./TurnBlock";
 import { TurnSparkline } from "./TurnSparkline";
 
+const LOAD_TIMEOUT_MS = 20_000;
+
 export function TraceReaderView({
   dataset,
   traceId,
@@ -38,15 +40,21 @@ export function TraceReaderView({
 
   const load = async () => {
     setLoadError(null);
+    // A request the browser cannot send stays pending with no error, so fail it and offer Retry.
+    const signal = AbortSignal.timeout(LOAD_TIMEOUT_MS);
     try {
       const [d, anns] = await Promise.all([
-        api.getTrace(dataset, traceId),
-        api.listAnnotations(dataset),
+        api.getTrace(dataset, traceId, signal),
+        api.listAnnotations(dataset, signal),
       ]);
       setDetail(d);
       setAllNotes(anns.annotations);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
+      if (err instanceof DOMException && err.name === "TimeoutError") {
+        setLoadError(`no response after ${LOAD_TIMEOUT_MS / 1000} s`);
+      } else {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
