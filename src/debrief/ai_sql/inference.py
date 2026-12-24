@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -42,14 +43,20 @@ if TYPE_CHECKING:
   from debrief.schemas import ClassificationRequest
   from debrief.store import DatasetStore
 
+logger = logging.getLogger(__name__)
+
+
+def _bad_request_message(response: httpx.Response) -> str:
+  if response.status_code != 400:
+    return ""
+  try:
+    return str(response.json()["error"]["message"])
+  except (ValueError, KeyError, TypeError):
+    return ""
+
 
 def _rejects_disabled_thinking(response: httpx.Response) -> bool:
-  if response.status_code != 400:
-    return False
-  try:
-    message = str(response.json()["error"]["message"])
-  except (ValueError, KeyError, TypeError):
-    return False
+  message = _bad_request_message(response)
   return "thinking" in message and "disabled" in message
 
 
@@ -80,6 +87,7 @@ class ModelProvider:
     self.settings = settings
     self._credentials: Any = None
     self._credential_lock = asyncio.Lock()
+    self._send_reasoning_effort = True
 
   async def _vertex_credentials(self) -> tuple[str, str | None, dict[str, str]]:
     settings = self.settings
@@ -209,6 +217,9 @@ class ModelProvider:
         "messages": [{"role": "system", "content": instruction}, user_message],
         limit_field: max_tokens,
       }
+      if provider == "openai" and self._send_reasoning_effort:
+        # Reasoning tokens count against the limit and would exhaust the short judgment budgets.
+        body["reasoning_effort"] = "none"
       if not text_mode:
         body["response_format"] = (
           {"type": "json_object"}
@@ -228,6 +239,22 @@ class ModelProvider:
       else:
         if response.is_success:
           break
+        message = _bad_request_message(response)
+        if "reasoning_effort" in body and "reasoning_effort" in message:
+          if "Unrecognized request argument" not in message:
+            raise InferenceError(
+              f'OpenAI model {settings.inference_model} rejected reasoning_effort "none", which '
+              "Debrief needs to fit short judgments in their output budgets. "
+              "Select a model that accepts it."
+            )
+          # Models without reasoning effort, such as gpt-4.1-mini, reject the field outright.
+          logger.warning(
+            "OpenAI model %s does not accept reasoning_effort; sending requests without it.",
+            settings.inference_model,
+          )
+          self._send_reasoning_effort = False
+          del body["reasoning_effort"]
+          continue
         if provider == "anthropic" and _rejects_disabled_thinking(response):
           raise InferenceError(
             f"Anthropic model {settings.inference_model} rejected disabled thinking, which "

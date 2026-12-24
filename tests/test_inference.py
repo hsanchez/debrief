@@ -168,6 +168,7 @@ async def test_provider_requests(
     else:
       assert request.headers["Authorization"] == "Bearer secret"
       assert body["response_format"]["json_schema"]["schema"]["required"] == ["label"]
+      assert body.get("reasoning_effort") == ("none" if provider == "openai" else None)
     return httpx.Response(200, json=data)
 
   async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
@@ -1117,6 +1118,67 @@ async def test_anthropic_rejection_names_disabled_thinking(
     with pytest.raises(InferenceError) as raised:
       await ModelProvider(settings).generate(client, "Classify", Classification)
   assert str(raised.value).startswith(expected)
+
+
+async def test_openai_drops_rejected_reasoning_effort_and_remembers(
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  settings = Settings(inference_provider="openai", inference_model="test", inference_api_key="test")
+  sent: list[str | None] = []
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    effort = json.loads(request.content).get("reasoning_effort")
+    sent.append(effort)
+    if effort is not None:
+      message = "Unrecognized request argument supplied: reasoning_effort"
+      return httpx.Response(400, json={"error": {"message": message}})
+    content = '{"label":"neutral"}'
+    return httpx.Response(
+      200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+    )
+
+  provider = ModelProvider(settings)
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    for _ in range(2):
+      result = await provider.generate(client, "Classify", Classification)
+      assert result.label == "neutral"
+  assert sent == ["none", None, None]
+  assert [record.getMessage() for record in caplog.records] == [
+    "OpenAI model test does not accept reasoning_effort; sending requests without it."
+  ]
+
+
+async def test_openai_rejects_model_that_requires_reasoning() -> None:
+  settings = Settings(inference_provider="openai", inference_model="test", inference_api_key="test")
+  sent: list[str | None] = []
+  message = "Unsupported value: 'reasoning_effort' does not support 'none' with this model."
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    sent.append(json.loads(request.content).get("reasoning_effort"))
+    return httpx.Response(400, json={"error": {"message": message}})
+
+  provider = ModelProvider(settings)
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    for _ in range(2):
+      with pytest.raises(
+        InferenceError, match='OpenAI model test rejected reasoning_effort "none"'
+      ):
+        await provider.generate(client, "Classify", Classification)
+  assert sent == ["none", "none"]
+
+
+async def test_openai_reports_unrelated_bad_request() -> None:
+  settings = Settings(inference_provider="openai", inference_model="test", inference_api_key="test")
+  sent: list[str | None] = []
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    sent.append(json.loads(request.content).get("reasoning_effort"))
+    return httpx.Response(400, json={"error": {"message": "Invalid schema for response_format"}})
+
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    with pytest.raises(InferenceError, match="openai returned HTTP 400"):
+      await ModelProvider(settings).generate(client, "Classify", Classification)
+  assert sent == ["none"]
 
 
 def test_provider_api_rejects_cross_site_and_requires_remote_token(tmp_path: Path) -> None:
