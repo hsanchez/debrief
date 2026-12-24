@@ -406,13 +406,13 @@ class ErrorAnalysisLoop:
     running = self._running_tasks.get(store.slug)
     if not running:
       active = self._active_state.pop(store.slug, None)
-      if active and active.get("quail_query_id"):
-        self.executor.cancel(active["quail_query_id"])
-        return active["quail_query_id"]
+      if active and active.get("query_id"):
+        self.executor.cancel(active["query_id"])
+        return active["query_id"]
       return None
     query_id, task = running
     active = self._active_state.get(store.slug) or {}
-    live_id = active.get("quail_query_id") or query_id
+    live_id = active.get("query_id") or query_id
     self.executor.cancel(live_id)
     if live_id != query_id:
       self.executor.cancel(query_id)
@@ -472,7 +472,7 @@ class ErrorAnalysisLoop:
     run_row = {
       "run_id": run_id,
       "prompt_version_id": pv["prompt_version_id"],
-      "quail_query_id": query_id,
+      "query_id": query_id,
       "run_type": "open_code_uncoded" if mode == "uncoded_first" else "open_code_refresh",
       "model": explain.model,
       "device": explain.device,
@@ -498,7 +498,7 @@ class ErrorAnalysisLoop:
       last_metrics: dict[str, Any] = {}
       self._active_state[store.slug] = {
         "run_id": run_id,
-        "quail_query_id": query_id,
+        "query_id": query_id,
         "run_type": run_row["run_type"],
         "status": "running",
         "completed_rows": 0,
@@ -820,7 +820,7 @@ class ErrorAnalysisLoop:
     completed = 0
     self._active_state[store.slug] = {
       "run_id": run_id,
-      "quail_query_id": query_id,
+      "query_id": query_id,
       "run_type": "axial_apply",
       "status": "running",
       "completed_rows": 0,
@@ -896,7 +896,7 @@ class ErrorAnalysisLoop:
     run_row = {
       "run_id": run_id,
       "prompt_version_id": "",
-      "quail_query_id": query_id,
+      "query_id": query_id,
       "run_type": "axial_apply",
       "model": explain.model,
       "device": explain.device,
@@ -1017,7 +1017,7 @@ class ErrorAnalysisLoop:
     run_row = {
       "run_id": run_id,
       "prompt_version_id": "",
-      "quail_query_id": query_id,
+      "query_id": query_id,
       "run_type": "divergence",
       "model": self.settings.inference_model,
       "device": self.executor.backend_mode,

@@ -55,11 +55,6 @@ def _bad_request_message(response: httpx.Response) -> str:
     return ""
 
 
-def _rejects_disabled_thinking(response: httpx.Response) -> bool:
-  message = _bad_request_message(response)
-  return "thinking" in message and "disabled" in message
-
-
 def _user_content(
   prompt: str, images: tuple[str, ...], provider: str | None
 ) -> str | list[dict[str, Any]]:
@@ -88,6 +83,7 @@ class ModelProvider:
     self._credentials: Any = None
     self._credential_lock = asyncio.Lock()
     self._send_reasoning_effort = True
+    self._anthropic_thinking = "disabled"
 
   async def _vertex_credentials(self) -> tuple[str, str | None, dict[str, str]]:
     settings = self.settings
@@ -167,7 +163,7 @@ class ModelProvider:
         "system": instruction,
         "max_tokens": max_tokens,
         # Thinking tokens count against max_tokens and would exhaust the short judgment budgets.
-        "thinking": {"type": "disabled"},
+        "thinking": {"type": self._anthropic_thinking},
       }
       if not text_mode:
         body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
@@ -248,14 +244,27 @@ class ModelProvider:
               "Select a model that accepts it."
             )
           # Models without reasoning effort, such as gpt-4.1-mini, reject the field outright.
-          logger.warning(
-            "OpenAI model %s does not accept reasoning_effort; sending requests without it.",
-            settings.inference_model,
-          )
+          if self._send_reasoning_effort:
+            logger.warning(
+              "OpenAI model %s does not accept reasoning_effort; sending requests without it.",
+              settings.inference_model,
+            )
           self._send_reasoning_effort = False
           del body["reasoning_effort"]
           continue
-        if provider == "anthropic" and _rejects_disabled_thinking(response):
+        rejected_disabled = provider == "anthropic" and body["thinking"] == {"type": "disabled"}
+        if rejected_disabled and "thinking" in message and "disabled" in message:
+          if "between_tools" in message:
+            # Claude Sonnet 5.5 turns thinking off with between_tools instead. Thinking stays off
+            # because these requests define no tools.
+            if self._anthropic_thinking == "disabled":
+              logger.warning(
+                "Anthropic model %s does not accept disabled thinking; sending between_tools.",
+                settings.inference_model,
+              )
+            self._anthropic_thinking = "between_tools"
+            body["thinking"] = {"type": "between_tools"}
+            continue
           raise InferenceError(
             f"Anthropic model {settings.inference_model} rejected disabled thinking, which "
             "Debrief needs to fit short judgments in their output budgets. "

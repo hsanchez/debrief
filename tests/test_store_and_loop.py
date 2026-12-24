@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+import lancedb
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
@@ -20,6 +21,7 @@ from debrief.judgments import (
 )
 from debrief.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
 from debrief.mosaic import MosaicDuckDBPool
+from debrief.schemas import RUNS_SCHEMA
 from debrief.store import DatasetStore, run_limited
 
 
@@ -321,3 +323,26 @@ def test_compiled_queries_plan_in_sqlite_without_a_provider(tmp_path: Path) -> N
     plan = executor.explain(sql, tables)
     assert plan.backend == "sqlite"
     assert "SCAN" in plan.plan_text
+
+
+async def test_opening_legacy_dataset_renames_run_query_column(tmp_path: Path) -> None:
+  DatasetStore("legacy", str(tmp_path / "legacy"))
+  legacy_schema = pa.schema(
+    [
+      pa.field("quail_query_id", field.type) if field.name == "query_id" else field
+      for field in RUNS_SCHEMA
+    ]
+  )
+  legacy_row = {name: None for name in legacy_schema.names}
+  legacy_row |= {"run_id": "run_old", "quail_query_id": "legacy:run_old", "status": "succeeded"}
+  lancedb.connect(str(tmp_path / "legacy")).create_table(
+    "runs", data=pa.Table.from_pylist([legacy_row], schema=legacy_schema), mode="overwrite"
+  )
+
+  store = DatasetStore("legacy", str(tmp_path / "legacy"))
+  await store.upsert_run({"run_id": "run_new", "query_id": "legacy:run_new"})
+
+  assert store.table("runs").schema.names == RUNS_SCHEMA.names
+  runs = {row["run_id"]: row["query_id"] for row in store.read_rows("runs")}
+  assert runs == {"run_old": "legacy:run_old", "run_new": "legacy:run_new"}
+  DatasetStore("legacy", str(tmp_path / "legacy"))

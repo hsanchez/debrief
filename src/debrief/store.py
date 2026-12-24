@@ -135,6 +135,27 @@ class DatasetStore:
       if name not in existing:
         empty = pa.Table.from_pylist([], schema=schema)
         self.db.create_table(name, data=empty, schema=schema, exist_ok=True)
+    if "runs" in existing:
+      self._rename_legacy_run_column()
+
+  def _rename_legacy_run_column(self) -> None:
+    """Rename `quail_query_id` to `query_id` in runs tables created before Quail was removed.
+
+    Raises:
+      ValueError: LanceDB could not rename the column.
+    """
+    # Runs are rewritten with RUNS_SCHEMA, which would drop the old column's values.
+    if "quail_query_id" not in self.table("runs").schema.names:
+      return
+    logger.info("Renaming runs.quail_query_id to query_id in dataset %s", self.slug)
+    # LanceDB annotates each alteration as an iterable, but its runtime requires a dict.
+    rename: Any = {"path": "quail_query_id", "rename": "query_id"}
+    try:
+      self.table("runs").alter_columns(rename)
+    except ValueError:
+      # Another process opening the same dataset may have renamed it first.
+      if "quail_query_id" in self.table("runs").schema.names:
+        raise
 
   def table(self, name: str) -> Table:
     return self.db.open_table(name)

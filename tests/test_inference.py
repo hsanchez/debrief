@@ -1089,12 +1089,6 @@ async def test_comparison_rejects_truncation_reported_by_hosted_provider(
       '"thinking.type.disabled" is not supported for this model.',
       "Anthropic model test rejected disabled thinking",
     ),
-    (
-      400,
-      'To turn thinking off on this model, send "thinking": {"type": "between_tools"} '
-      'instead of {"type": "disabled"}.',
-      "Anthropic model test rejected disabled thinking",
-    ),
     (400, "max_tokens: must be at least 1", "anthropic returned HTTP 400."),
     (401, "invalid x-api-key", "anthropic returned HTTP 401."),
     (400, None, "anthropic returned HTTP 400."),
@@ -1118,6 +1112,57 @@ async def test_anthropic_rejection_names_disabled_thinking(
     with pytest.raises(InferenceError) as raised:
       await ModelProvider(settings).generate(client, "Classify", Classification)
   assert str(raised.value).startswith(expected)
+
+
+async def test_anthropic_switches_to_between_tools_and_remembers(
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  settings = Settings(
+    inference_provider="anthropic", inference_model="test", inference_api_key="test"
+  )
+  sent: list[str] = []
+  message = (
+    'To turn thinking off on this model, send "thinking": {"type": "between_tools"} '
+    'instead of {"type": "disabled"}.'
+  )
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    thinking = json.loads(request.content)["thinking"]["type"]
+    sent.append(thinking)
+    if thinking == "disabled":
+      return httpx.Response(400, json={"error": {"message": message}})
+    content = [{"type": "text", "text": '{"label":"neutral"}'}]
+    return httpx.Response(200, json={"stop_reason": "end_turn", "content": content})
+
+  provider = ModelProvider(settings)
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    for _ in range(2):
+      result = await provider.generate(client, "Classify", Classification)
+      assert result.label == "neutral"
+  assert sent == ["disabled", "between_tools", "between_tools"]
+  assert [record.getMessage() for record in caplog.records] == [
+    "Anthropic model test does not accept disabled thinking; sending between_tools."
+  ]
+
+
+async def test_anthropic_reports_rejected_between_tools() -> None:
+  settings = Settings(
+    inference_provider="anthropic", inference_model="test", inference_api_key="test"
+  )
+  sent: list[str] = []
+  message = (
+    'To turn thinking off on this model, send "thinking": {"type": "between_tools"} '
+    'instead of {"type": "disabled"}.'
+  )
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    sent.append(json.loads(request.content)["thinking"]["type"])
+    return httpx.Response(400, json={"error": {"message": message}})
+
+  async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+    with pytest.raises(InferenceError, match=r"^anthropic returned HTTP 400\.$"):
+      await ModelProvider(settings).generate(client, "Classify", Classification)
+  assert sent == ["disabled", "between_tools"]
 
 
 async def test_openai_drops_rejected_reasoning_effort_and_remembers(

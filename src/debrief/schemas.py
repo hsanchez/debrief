@@ -106,7 +106,7 @@ RUNS_SCHEMA = pa.schema(
   [
     pa.field("run_id", pa.string()),
     pa.field("prompt_version_id", pa.string()),
-    pa.field("quail_query_id", pa.string()),
+    pa.field("query_id", pa.string()),
     pa.field(
       "run_type", pa.string()
     ),  # 'open_code_uncoded'|'open_code_refresh'|'axial_apply'|'divergence'|'sql'
