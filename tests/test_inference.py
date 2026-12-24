@@ -161,6 +161,7 @@ async def test_provider_requests(
     if provider == "anthropic":
       assert request.headers["x-api-key"] == "secret"
       assert body["output_config"]["format"]["schema"]["required"] == ["label"]
+      assert body["thinking"] == {"type": "disabled"}
     elif provider == "vertex":
       assert request.headers["Authorization"] == "Bearer secret"
       assert body["generationConfig"]["responseJsonSchema"]["required"] == ["label"]
@@ -1077,6 +1078,38 @@ async def test_comparison_rejects_truncation_reported_by_hosted_provider(
   async with httpx.AsyncClient(transport=transport) as client:
     with pytest.raises(InferenceError, match="Semantic comparison reached its output limit"):
       await ModelProvider(settings).generate(client, "Compare", ComparisonResult)
+
+
+@pytest.mark.parametrize(
+  ("status", "error", "expected"),
+  [
+    (
+      400,
+      '"thinking.type.disabled" is not supported for this model.',
+      "Anthropic model test cannot run with thinking disabled",
+    ),
+    (
+      400,
+      'To turn thinking off on this model, send "thinking": {"type": "between_tools"} '
+      'instead of {"type": "disabled"}.',
+      "Anthropic model test cannot run with thinking disabled",
+    ),
+    (400, "max_tokens: must be at least 1", "anthropic returned HTTP 400."),
+    (401, "invalid x-api-key", "anthropic returned HTTP 401."),
+  ],
+)
+async def test_anthropic_rejection_names_disabled_thinking(
+  status: int, error: str, expected: str
+) -> None:
+  settings = Settings(
+    inference_provider="anthropic", inference_model="test", inference_api_key="test"
+  )
+  body = {"type": "error", "error": {"type": "invalid_request_error", "message": error}}
+  transport = httpx.MockTransport(lambda request: httpx.Response(status, json=body))
+  async with httpx.AsyncClient(transport=transport) as client:
+    with pytest.raises(InferenceError) as raised:
+      await ModelProvider(settings).generate(client, "Classify", Classification)
+  assert str(raised.value).startswith(expected)
 
 
 def test_provider_api_rejects_cross_site_and_requires_remote_token(tmp_path: Path) -> None:

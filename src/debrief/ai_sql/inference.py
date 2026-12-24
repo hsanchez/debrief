@@ -43,6 +43,16 @@ if TYPE_CHECKING:
   from debrief.store import DatasetStore
 
 
+def _rejects_disabled_thinking(response: httpx.Response) -> bool:
+  if response.status_code != 400:
+    return False
+  try:
+    message = str(response.json()["error"]["message"])
+  except (ValueError, KeyError, TypeError):
+    return False
+  return "thinking" in message and "disabled" in message
+
+
 def _user_content(
   prompt: str, images: tuple[str, ...], provider: str | None
 ) -> str | list[dict[str, Any]]:
@@ -148,6 +158,8 @@ class ModelProvider:
         "messages": [user_message],
         "system": instruction,
         "max_tokens": max_tokens,
+        # Thinking tokens count against max_tokens and would exhaust the short judgment budgets.
+        "thinking": {"type": "disabled"},
       }
       if not text_mode:
         body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
@@ -216,6 +228,11 @@ class ModelProvider:
       else:
         if response.is_success:
           break
+        if provider == "anthropic" and _rejects_disabled_thinking(response):
+          raise InferenceError(
+            f"Anthropic model {settings.inference_model} cannot run with thinking disabled. "
+            "Use a model that can, such as claude-haiku-5-5."
+          )
         if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
           raise InferenceError(f"{provider} returned HTTP {response.status_code}.")
       await asyncio.sleep(2**attempt)
