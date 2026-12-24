@@ -1086,26 +1086,33 @@ async def test_comparison_rejects_truncation_reported_by_hosted_provider(
     (
       400,
       '"thinking.type.disabled" is not supported for this model.',
-      "Anthropic model test cannot run with thinking disabled",
+      "Anthropic model test rejected disabled thinking",
     ),
     (
       400,
       'To turn thinking off on this model, send "thinking": {"type": "between_tools"} '
       'instead of {"type": "disabled"}.',
-      "Anthropic model test cannot run with thinking disabled",
+      "Anthropic model test rejected disabled thinking",
     ),
     (400, "max_tokens: must be at least 1", "anthropic returned HTTP 400."),
     (401, "invalid x-api-key", "anthropic returned HTTP 401."),
+    (400, None, "anthropic returned HTTP 400."),
   ],
 )
 async def test_anthropic_rejection_names_disabled_thinking(
-  status: int, error: str, expected: str
+  status: int, error: str | None, expected: str
 ) -> None:
   settings = Settings(
     inference_provider="anthropic", inference_model="test", inference_api_key="test"
   )
   body = {"type": "error", "error": {"type": "invalid_request_error", "message": error}}
-  transport = httpx.MockTransport(lambda request: httpx.Response(status, json=body))
+
+  def reply(request: httpx.Request) -> httpx.Response:
+    if error is None:
+      return httpx.Response(status, text="<html>Bad Gateway Request</html>")
+    return httpx.Response(status, json=body)
+
+  transport = httpx.MockTransport(reply)
   async with httpx.AsyncClient(transport=transport) as client:
     with pytest.raises(InferenceError) as raised:
       await ModelProvider(settings).generate(client, "Classify", Classification)

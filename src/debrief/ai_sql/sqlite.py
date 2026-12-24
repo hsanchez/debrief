@@ -1,4 +1,4 @@
-"""Execute Quail-style AI queries on a private SQLite connection."""
+"""Execute AI-SQL queries on a private SQLite connection."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def is_ai_sql(sql: str) -> bool:
 
 
 def translate_sql(sql: str) -> str:
-  """Adapt Quail-style function names and literals to SQLite syntax.
+  """Adapt AI-SQL function names and literals to SQLite syntax.
 
   Raises:
     SQLiteQueryError: SQL references an unsupported AI function.

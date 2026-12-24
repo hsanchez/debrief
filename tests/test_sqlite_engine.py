@@ -1,4 +1,4 @@
-"""Quail-style text functions compose with SQLite SQL and execution rules."""
+"""AI-SQL text functions compose with SQLite SQL and execution rules."""
 
 import json
 import sqlite3

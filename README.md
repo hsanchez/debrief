@@ -30,9 +30,6 @@ Run one Debrief writer process per remote dataset. CLI clients can submit concur
 
 ## Configure model inference
 
-If upgrading from Quail or Modal, use the provider settings below to replace your old connection settings.
-You can remove the old `quail_connection.json` from the storage directory when you finish retiring that connection.
-
 Set `DEBRIEF_INFERENCE_PROVIDER` and `DEBRIEF_INFERENCE_MODEL` before launching Debrief.
 SQLite runs Debrief's AI-SQL with the configured model for open coding, axial coding, and semantic comparison. Existing
 datasets use the same LanceDB tables, and Debrief reuses validated model outputs
@@ -43,7 +40,7 @@ Deleting it deletes both. Newly created files are private to the process user.
 | Provider value | Configuration |
 | --- | --- |
 | `openai` | Set `OPENAI_API_KEY` and select a model that supports structured outputs. |
-| `anthropic` | Set `ANTHROPIC_API_KEY` and select a model that supports structured outputs. |
+| `anthropic` | Set `ANTHROPIC_API_KEY` and select a model that supports structured outputs and disabled thinking, such as `claude-haiku-5-5`. Debrief disables thinking so short judgments fit their output budgets. |
 | `vertex` | Run `uv sync --extra vertex`, configure Application Default Credentials, and set `DEBRIEF_INFERENCE_VERTEX_PROJECT` and `DEBRIEF_INFERENCE_VERTEX_LOCATION` (default `global`). |
 | `openai-compatible` | Set `DEBRIEF_INFERENCE_BASE_URL` to the API base, such as `http://localhost:11434/v1` for Ollama. Set `DEBRIEF_INFERENCE_API_KEY` if required. Set `DEBRIEF_INFERENCE_JSON_MODE=true` for endpoints that support JSON mode without structured outputs. |
 

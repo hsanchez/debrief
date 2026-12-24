@@ -230,8 +230,9 @@ class ModelProvider:
           break
         if provider == "anthropic" and _rejects_disabled_thinking(response):
           raise InferenceError(
-            f"Anthropic model {settings.inference_model} cannot run with thinking disabled. "
-            "Use a model that can, such as claude-haiku-5-5."
+            f"Anthropic model {settings.inference_model} rejected disabled thinking, which "
+            "Debrief needs to fit short judgments in their output budgets. "
+            "Select a model that accepts it."
           )
         if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
           raise InferenceError(f"{provider} returned HTTP {response.status_code}.")
