@@ -21,14 +21,15 @@ from debrief.ai_sql.inference import ProviderExecutor
 from debrief.ai_sql.sqlite import query_batches
 from debrief.config import Settings
 from debrief.importers.common import render_behavior_turn
-from debrief.query_execution import AXIAL_TRACE_GAP, normalize_batch
-from debrief.store import DatasetStore, utc_now
-from debrief.workflow_inference import (
+from debrief.judgments import (
+  AXIAL_TRACE_GAP,
   compare_traces,
   match_axial_code,
+  normalize_batch,
   review_handoff,
   review_request_completion,
 )
+from debrief.store import DatasetStore, utc_now
 
 
 def compute_structural_divergence(left_detail: dict[str, Any], right_detail: dict[str, Any]) -> int:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -18,21 +19,24 @@ from pydantic_settings import SettingsConfigDict
 
 from debrief import agent, mcp_server
 from debrief.ai_sql import InferenceError, InvalidModelOutputError, ProviderExecutor, inference
-from debrief.ai_sql.contracts import ModelOutput, SQLiteQueryError
+from debrief.ai_sql.contracts import Evaluate, ModelOutput, SQLiteQueryError
 from debrief.ai_sql.inference import ModelProvider
 from debrief.ai_sql.operators import Classification, Completion
 from debrief.config import Settings
 from debrief.demo_data import seed_demo_dataset
 from debrief.importers.common import RawSpan, RawTrace, normalize_raw_trace
-from debrief.loop import ErrorAnalysisLoop, EventBus
-from debrief.server import create_app
-from debrief.store import DatasetStore, StoreRegistry
-from debrief.workflow_inference import (
+from debrief.judgments import (
   AxialDecision,
   ComparisonResult,
   HandoffReview,
   RequestCompletionReview,
+  match_axial_code,
+  review_handoff,
+  review_request_completion,
 )
+from debrief.loop import ErrorAnalysisLoop, EventBus
+from debrief.server import create_app
+from debrief.store import DatasetStore, StoreRegistry
 
 
 def test_entry_points_import_without_legacy_dependencies(tmp_path: Path) -> None:
@@ -1223,3 +1227,167 @@ async def test_stopped_sql_query_logs_no_background_failure(
   finally:
     loop.set_exception_handler(previous_handler)
   assert [context["message"] for context in unhandled] == []
+
+
+def _evaluator(result: ModelOutput | None) -> Evaluate:
+  async def evaluate(
+    prompt: str,
+    output: type[Any],
+    validate: Callable[[Any], None],
+    *,
+    tokens: int | None = None,
+    images: tuple[str, ...] = (),
+  ) -> tuple[Any, bool]:
+    if result is None:
+      raise InvalidModelOutputError("The model returned malformed output.")
+    validate(result)
+    return result, False
+
+  return evaluate
+
+
+def _completion_review(
+  status: Literal["completed", "incomplete", "uncertain"], turn: int, prior_evidence: str = ""
+) -> RequestCompletionReview:
+  return RequestCompletionReview(
+    requested_action="cancel the order",
+    observed_action="asked for the order number",
+    blocker="",
+    prior_evidence=prior_evidence,
+    status=status,
+    evidence_turn=turn,
+  )
+
+
+_COMPLETION_TRACE = "[TURN 1] My order number is 4821.\n[TURN 2] Please send your order number."
+
+
+def _review_completion(
+  review: RequestCompletionReview | None, evidence_turns: dict[str, set[int]]
+) -> Awaitable[tuple[str | None, bool]]:
+  return review_request_completion(
+    _evaluator(review),
+    _COMPLETION_TRACE,
+    "Did the agent complete the request?",
+    None,
+    max_tokens=64,
+    evidence_turns=evidence_turns,
+  )
+
+
+_ALL_TURNS = {_COMPLETION_TRACE: {1, 2}}
+_HANDOFF_TRACE = "Handoff at turn 2.\n[TURN 2] Transferring you now."
+
+
+@pytest.mark.parametrize(
+  ("judge", "expected", "level", "message"),
+  [
+    (
+      lambda: match_axial_code(
+        _evaluator(AxialDecision(evidence="not in the trace", value=True)),
+        "The agent retried the same call.",
+        "Repeated tool call",
+        None,
+        tokens=64,
+      ),
+      None,
+      logging.WARNING,
+      "Discarded axial coding judgment: Axial coding returned a match without a quote",
+    ),
+    (
+      lambda: _review_completion(None, _ALL_TURNS),
+      None,
+      logging.WARNING,
+      "Discarded request-completion review: The model returned malformed output.",
+    ),
+    (
+      lambda: _review_completion(_completion_review("uncertain", 2), _ALL_TURNS),
+      "no_issue",
+      logging.INFO,
+      "Request-completion review was uncertain",
+    ),
+    (
+      lambda: _review_completion(_completion_review("incomplete", 2), {}),
+      "no_issue",
+      logging.WARNING,
+      "the trace has no recorded evidence turns",
+    ),
+    (
+      lambda: _review_completion(_completion_review("incomplete", 3), _ALL_TURNS),
+      "no_issue",
+      logging.INFO,
+      "turn 3 is outside the trace evidence",
+    ),
+    (
+      lambda: _review_completion(
+        _completion_review("incomplete", 3), {_COMPLETION_TRACE: {1, 2, 3}}
+      ),
+      "no_issue",
+      logging.INFO,
+      "the trace has no header for turn 3",
+    ),
+    (
+      lambda: _review_completion(
+        _completion_review("incomplete", 2, "shipping address on file"), _ALL_TURNS
+      ),
+      "no_issue",
+      logging.INFO,
+      "the cited information is not before turn 2",
+    ),
+    (
+      lambda: review_handoff(
+        _evaluator(HandoffReview(evidence="not in the trace", justified=True)),
+        _HANDOFF_TRACE,
+        "Was the handoff justified?",
+        None,
+        max_tokens=64,
+      ),
+      None,
+      logging.WARNING,
+      "Discarded handoff review: Handoff review returned a justification without a quote",
+    ),
+    (
+      lambda: review_handoff(
+        _evaluator(HandoffReview(evidence="", justified=None)),
+        _HANDOFF_TRACE,
+        "Was the handoff justified?",
+        None,
+        max_tokens=64,
+      ),
+      None,
+      logging.INFO,
+      "Handoff review could not decide",
+    ),
+  ],
+)
+async def test_discarded_judgment_logs_its_reason(
+  caplog: pytest.LogCaptureFixture,
+  judge: Callable[[], Awaitable[tuple[str | None, bool]]],
+  expected: str | None,
+  level: int,
+  message: str,
+) -> None:
+  caplog.set_level(logging.INFO, logger="debrief.judgments")
+  result, _ = await judge()
+  assert result == expected
+  assert [record.levelno for record in caplog.records] == [level]
+  assert message in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize(
+  ("review", "expected"),
+  [
+    (_completion_review("completed", 2), "no_issue"),
+    (
+      _completion_review("incomplete", 2, "My order number is 4821."),
+      "unnecessary_prerequisite | turn 2 |",
+    ),
+  ],
+)
+async def test_accepted_request_completion_review_logs_nothing(
+  caplog: pytest.LogCaptureFixture, review: RequestCompletionReview, expected: str
+) -> None:
+  caplog.set_level(logging.INFO, logger="debrief.judgments")
+  result, _ = await _review_completion(review, _ALL_TURNS)
+  assert result is not None and result.startswith(expected)
+  assert caplog.records == []

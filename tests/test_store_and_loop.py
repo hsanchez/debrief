@@ -13,13 +13,13 @@ from debrief.agent import propose_axial_codes_with_agent
 from debrief.ai_sql import InferenceUnavailableError, ProviderExecutor
 from debrief.config import Settings
 from debrief.demo_data import seed_demo_dataset
-from debrief.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
-from debrief.mosaic import MosaicDuckDBPool
-from debrief.query_execution import (
+from debrief.judgments import (
   normalize_axial_apply_row,
   normalize_divergence_row,
   normalize_open_code_row,
 )
+from debrief.loop import ErrorAnalysisLoop, EventBus, PromptCompiler, compute_structural_divergence
+from debrief.mosaic import MosaicDuckDBPool
 from debrief.store import DatasetStore, run_limited
 
 

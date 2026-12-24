@@ -10,7 +10,7 @@ from debrief.ai_sql.contracts import ModelOutput
 from debrief.ai_sql.inference import ModelProvider
 from debrief.ai_sql.operators import Classification, Completion, Decision
 from debrief.config import Settings
-from debrief.workflow_inference import AxialDecision, ComparisonResult
+from debrief.judgments import AxialDecision, ComparisonResult
 
 
 @pytest.fixture
